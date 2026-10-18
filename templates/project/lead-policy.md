@@ -11,9 +11,16 @@
 ## Good worker tasks
 - Implementing to an existing pattern with a narrow file scope, tests, fakes, docs, boilerplate.
 
+## Delegation threshold
+- Hand a task to a worker only when it is roughly 150+ changed lines or needs reading 4+ files; do smaller work yourself.
+- <project-specific exceptions>
+
 ## Worker choice
 - Default worker: see `board.default_worker` in `config.toml`.
 - <e.g. "use `claude --model small` for test-writing, `agy` for everything else">
+
+## Guard per subproject
+- <e.g. a spec touching `backend/` gets `## Guard` with `cd backend; uv run pytest -q`>
 
 ## Final verification (Step 5)
 ```

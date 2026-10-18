@@ -44,3 +44,45 @@ def test_verify_commands_reads_only_the_verify_block():
             "# comment\n<placeholder>\ncd crawler; uv run pytest -q\n\nuv run ruff check src\n```\n\n## Done when\n- x\n")
     assert verify_commands(spec) == ["cd crawler; uv run pytest -q", "uv run ruff check src"]
     assert verify_commands("# Task\n## Verify\nnone\n") == []
+
+
+def test_scope_paths_reads_only_the_first_bullet_list():
+    from agent_board.store import scope_paths
+    spec = ("# T\n\n## Scope\nMay modify:\n- `src/a.py`\n- `src/pkg/` and `tests/test_a.py` (only if needed)\n"
+            "  - `src/pkg/b.py`\n\nRead-only:\n- `docs/x.md`: why\n\n## Spec\n- `other.py`\n")
+    assert scope_paths(spec) == ["src/a.py", "src/pkg", "tests/test_a.py", "src/pkg/b.py"]
+    assert scope_paths("# T\n## Scope\n- `<path>`\n") == []
+    assert scope_paths("# T\n") == []
+
+
+def test_scopes_overlap():
+    from agent_board.store import scopes_overlap
+    assert scopes_overlap(["src/pkg"], ["src/pkg/b.py"])
+    assert scopes_overlap(["src/*.py"], ["src/x.py"])
+    assert not scopes_overlap(["src/a"], ["src/ab"])
+    assert not scopes_overlap(["a.txt"], ["b.txt"])
+    assert scopes_overlap([], ["b.txt"])  # unknown scope runs alone
+
+
+def test_guard_commands_merges_config_and_spec():
+    from agent_board.dispatch import guard_commands
+    spec = "# T\n## Verify\n```\nv\n```\n## Guard (optional)\n```\nuv run pytest -q\n<placeholder>\n```\n"
+    assert guard_commands(spec, ["uv run pytest -q", "lint"]) == ["uv run pytest -q", "lint"]
+    assert guard_commands(spec, None) == ["uv run pytest -q"]
+
+
+def test_child_env_drops_only_the_boards_own_venv(tmp_path):
+    import sys
+    from agent_board.dispatch import child_env
+    assert "VIRTUAL_ENV" not in child_env({"VIRTUAL_ENV": sys.prefix, "X": "1"})
+    assert child_env({"VIRTUAL_ENV": str(tmp_path)})["VIRTUAL_ENV"] == str(tmp_path)
+
+
+def test_signature_changes_skips_tests():
+    from agent_board.cli import signature_changes
+    diff = ("diff --git a/src/m.py b/src/m.py\n--- a/src/m.py\n+++ b/src/m.py\n@@ -1 +1 @@\n"
+            "-def run(db_url: str = DB_URL):\n+def run(db_url: str = \"\"):\n x = 1\n"
+            "diff --git a/tests/test_m.py b/tests/test_m.py\n--- a/tests/test_m.py\n+++ b/tests/test_m.py\n"
+            "@@ -1 +1 @@\n-def test_old():\n+def test_new():\n")
+    assert signature_changes(diff) == ["src/m.py: - def run(db_url: str = DB_URL):",
+                                       "src/m.py: + def run(db_url: str = \"\"):"]

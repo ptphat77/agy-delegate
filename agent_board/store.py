@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import tempfile
 import time
@@ -41,6 +42,60 @@ def retry(action, attempts: int = 20, delay: float = 0.05):
 
 def read_json(path: Path) -> dict:
     return json.loads(retry(lambda: path.read_text(encoding="utf-8")))
+
+
+# ---------------------------------------------------------------- spec sections
+
+def section(spec: str, name: str) -> str:
+    """The body of the spec's `## <name>` section ('' if missing)."""
+    match = re.search(rf"^##\s+{re.escape(name)}\b[^\n]*\n(.*?)(?=^##\s|\Z)", spec, re.M | re.S)
+    return match.group(1) if match else ""
+
+
+def section_commands(spec: str, name: str) -> list[str]:
+    """The command lines in the fenced block(s) of a spec section such as `## Verify`."""
+    blocks = re.findall(r"^```[^\n]*\n(.*?)^```", section(spec, name), re.M | re.S)
+    lines = [line.strip() for block in blocks for line in block.splitlines()]
+    return [line for line in lines if line and not line.startswith(("#", "<"))]
+
+
+def scope_paths(spec: str) -> list[str]:
+    """Paths the worker may modify: the backticked paths in the first bullet list of `## Scope`
+    (the read-only references that follow form a separate list).
+
+    A stray non-path token only makes the scope wider (more conservative). Empty when the spec
+    names no paths; such a task never runs in parallel with another.
+    """
+    paths: list[str] = []
+    for line in section(spec, "Scope").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if not stripped.startswith(("- ", "* ")):
+            if paths:
+                break  # end of the first list
+            continue
+        for token in re.findall(r"`([^`\s]+)`", stripped):
+            path = token.removeprefix("./").rstrip("/")
+            if re.fullmatch(r"[\w.\-/*?\[\]]+", path) and ("/" in path or "." in path) and path not in paths:
+                paths.append(path)
+    return paths
+
+
+def _literal_prefix(path: str) -> str:
+    """The part of a path before any glob character."""
+    return re.split(r"[*?\[]", path, maxsplit=1)[0].rstrip("/")
+
+
+def scopes_overlap(a: list[str], b: list[str]) -> bool:
+    """True if a path of one scope equals or contains a path of the other. An unknown scope overlaps all."""
+    if not a or not b:
+        return True
+    for x in map(_literal_prefix, a):
+        for y in map(_literal_prefix, b):
+            if not x or not y or x == y or y.startswith(x + "/") or x.startswith(y + "/"):
+                return True
+    return False
 
 
 class Store:

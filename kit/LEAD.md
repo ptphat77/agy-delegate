@@ -15,20 +15,23 @@ Project-specific rules live next to this kit:
 
 | Command | Effect |
 |---|---|
-| `board add <spec.md> [--worker W] [--model M] [--idle-timeout MIN]` | Put a task on the board, prints its id (T001…). `--worker`: a worker from config (default `board.default_worker`). `--model`: an alias from that worker's `models` (`small`, `heavy`…) or a model id. `--idle-timeout`: for tasks that run long silent commands |
-| `board dispatch [--watch]` | Work through every open task, then exit (`--watch`: wait for new ones) |
+| `board add <spec.md> [--worker W] [--model M] [--idle-timeout MIN] [--after T001,…]` | Put a task on the board, prints its id (T001…). `--worker`: a worker from config (default `board.default_worker`). `--model`: an alias from that worker's `models` (`small`, `heavy`…) or a model id. `--idle-timeout`: for tasks that run long silent commands. `--after`: start only once those tasks are no longer open |
+| `board dispatch [--watch] [--parallel N]` | Work through every open task, then exit (`--watch`: wait for new ones). `--parallel N` (default `board.parallel`): run up to N tasks at once whose `## Scope` paths do not overlap |
 | `board wait [--timeout S]` | Block until no task is open. Exit 2 on timeout, 3 if tasks wait but no dispatcher runs |
 | `board status` / `board inspect` | What the worker is doing; `inspect` adds its running commands and whether they use CPU |
-| `board kill-cmd` | Kill the worker's running command, keep the worker (it sees the failure and carries on) |
-| `board list` | Status, worker and tokens of every task |
-| `board show <id>` | Worker report + exact diff of what the worker changed |
+| `board kill-cmd [<id>]` | Kill the worker's running command, keep the worker (it sees the failure and carries on). Name the task when several run |
+| `board list` | Status, worker, tokens, Verify and Guard result of every task |
+| `board show <id>` | Worker report, Verify/Guard results, changed signature lines, diff of the task's scope, and a list of changes outside it |
 | `board accept <id>` / `board reject <id> <feedback.md>` | Accept, or send back with feedback (fixes run before new tasks) |
-| `board revert <id>` | Undo the worker's changes in the working tree |
+| `board revert <id> [--all]` | Undo the worker's changes in its scope (`--all`: every change made while it ran) |
 | `board requeue <id> [--worker W]` | Put a stuck / `worker_failed` task back, optionally to another worker |
 | `board archive <name>` | Move the finished board to `<plan_dir>/<name>/board` |
 
-Workers edit the **main working tree** in place, one task at a time. The board snapshots the tree
-when a task is claimed and when it finishes, so `show` shows only the worker's changes. A worker
+Workers edit the **main working tree** in place (several at once with `--parallel`, only when their
+scopes do not overlap). The board snapshots the tree when a task is claimed and when it finishes;
+`show` diffs only the task's `## Scope` paths and lists other changes separately (your own edits, a
+parallel task, or a scope violation). The scope is the backticked paths in the first bullet list of
+`## Scope`; a spec without them runs alone and `show` diffs the whole tree. A worker
 that ends without a report is retried once in a fresh process; then the task is `worker_failed`.
 Logs per run: `<board dir>/<id>-r<round>-a<attempt>.{brief.md,out.log,err.log}`.
 
@@ -51,6 +54,11 @@ Read the code and docs the task touches (as `lead-policy.md` says). Present a **
 - **Assignment table**: each task, who does it (you / which worker), file scope, order.
 - Verification commands.
 
+**When delegating pays off.** Every worker process pays a fixed overhead (~55k tokens for `agy`)
+plus the spec you write, and you still review and verify. Hand out a task only above the threshold
+in `lead-policy.md` (default: roughly 150+ changed lines, or work that needs reading 4+ files);
+do smaller ones yourself, or merge them into one task.
+
 Default split (unless `lead-policy.md` or the user says otherwise):
 - **You**: shared interfaces/contracts, core or subtle logic, cross-module changes, anything touching the project's hard constraints.
 - **Workers**: well-specified tasks with a narrow file scope: implementing to an existing pattern, tests, fakes, docs, boilerplate.
@@ -64,11 +72,13 @@ the design, the assignment table (`# | task | owner | worker/model | scope | sta
 2. **Save the worker's tokens** (exploring is what costs most):
    - Name the exact files, functions and lines to change and an example to imitate; paste the relevant interface/code instead of making the worker search.
    - List only read-only references that are really needed; restate the relevant project rules inside the spec instead of pointing at whole docs.
-   - Verify runs only the targeted tests, with quiet flags.
+   - Verify runs only the targeted tests, with quiet flags. Add a `## Guard` block (or rely on `board.guard`) with the broader check, e.g. the whole test suite of the subproject: the board runs it after Verify, so breakage outside the worker's scope shows up before you review.
+   - Name the callers and tests **outside** the scope that depend on what the task changes (patch targets, imports, defaults), and say whether the worker may update them. A rename or a moved function breaks them silently otherwise.
+   - Before handing out a change to shared resources (DB pools, caches, files, ports), check what else uses them while the project runs; the worker will not.
    - Pick the model by alias: `small` for boilerplate / tests by example / docs, nothing for normal tasks, `heavy` for tasks needing more reasoning.
    - Choose the worker for each task as `lead-policy.md` says (defaults: `board.default_worker`).
    - Each worker process pays a fixed prompt overhead before doing anything. Merge small tasks in the same file area into one task.
-3. `board add` each spec in the order it should run; write each board id into `plan.md`.
+3. `board add` each spec in the order it should run; write each board id into `plan.md`. With `--parallel`, tasks whose scopes are disjoint may start in any order: give a task `--after <id>` when it needs another task's result.
 4. `board status`. If no dispatcher is running, start `board dispatch` the way your entry point describes (in the background when your harness allows it). If one is running (`--watch`), do nothing more.
 5. Tell the user **one line**: `Handed N task(s) to <worker(s)>.`
 
@@ -80,9 +90,9 @@ the design, the assignment table (`# | task | owner | worker/model | scope | sta
 
 ## Step 4: Review every `submitted` / `worker_failed` task
 1. `board show <id>`: read the report and diff. For `worker_failed`, read the last run's `err.log` / `out.log` and `hung_commands` in the task JSON, then `requeue`, do it yourself, or `revert`.
-2. Check scope, spec, project rules, unneeded changes.
-3. After a report, the board runs the commands in the spec's `## Verify` fenced block itself (from the repo root) and `show` prints the result under `=== Verify run by the board` (`list` shows `verify ok` / `verify FAIL`). PASSED → no need to rerun them. FAILED → read the output: a failure caused by the worker means `reject` with that output; one outside its scope must be explained in its report. With no board result (no fenced Verify block), the report must contain the real Verify output (else `reject` with "run Verify and paste its output") and you run the commands yourself. If a result differs from the report, say so in the feedback and in the final summary.
-4. Good → `board accept`. Not good → write short, concrete feedback to `<plan_dir>/<feature>/task-<n>-fix-<k>.md` and `board reject`. After reviewing everything, if anything was rejected, start `dispatch` again (Step 2.4) and go back to Step 3. At most 2 fix rounds per task; after that fix it yourself, or `board revert` if the approach is wrong from the root.
+2. Check scope, spec, project rules, unneeded changes. Compare `=== Signature lines changed` with the report's `Behaviour changes:` line: a changed signature or default that the report does not mention is a reason to reject. Changes listed outside the scope that are not yours are a scope violation.
+3. After a report, the board runs the commands in the spec's `## Verify` fenced block itself (from the repo root) and `show` prints the result under `=== Verify run by the board` (`list` shows `verify ok` / `verify FAIL`). The same goes for `## Guard` / `board.guard` (`=== Guard run by the board`, `guard ok` / `guard FAIL`). PASSED → no need to rerun them. FAILED → read the output: a failure caused by the worker means `reject` with that output; one outside its scope must be explained in its report. With no board result (no fenced Verify block), the report must contain the real Verify output (else `reject` with "run Verify and paste its output") and you run the commands yourself. If a result differs from the report, say so in the feedback and in the final summary.
+4. Good → `board accept`. Not good → write short, concrete feedback to `<plan_dir>/<feature>/task-<n>-fix-<k>.md` and `board reject`. After reviewing everything, if anything was rejected, start `dispatch` again (Step 2.4) and go back to Step 3. At most 2 fix rounds per task; after that fix it yourself, or `board revert` if the approach is wrong from the root. A small fix (a few lines) is cheaper to make yourself than another worker round: do it, accept, and note it in `plan.md`.
 
 ## Step 5: Wrap up
 1. Run the full verification from `lead-policy.md` (the parts that apply).

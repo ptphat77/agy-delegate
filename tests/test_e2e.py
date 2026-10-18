@@ -164,3 +164,95 @@ def test_hung_command_is_killed_and_worker_continues(project):
 def test_worker_cannot_use_board(project):
     r = board(project, "add", "x.md", check=False, env={"BOARD_WORKER": "1"})
     assert r.returncode and "for the lead" in r.stderr
+
+
+# Worker that writes the files named on `WRITE:` lines of the brief, sleeping in between so that
+# parallel runs overlap in time; it logs start/end times to <task>.times.
+FAKE_SLOW = """
+import re, sys, time
+brief = sys.stdin.read()
+task = re.search(r"# Task id: (T\\d+)", brief).group(1)
+start = time.time()
+for path, text in re.findall(r"^WRITE: (\\S+) (.*)$", brief, re.M):
+    open(path, "w").write(text + "\\n")
+time.sleep(2)
+open(f"{task}.times", "w").write(f"{start} {time.time()}")
+print(f"WORKER REPORT {task}\\nFiles: x\\nVerify: none\\nok\\nNotes: none")
+"""
+
+
+def add_slow_worker(root):
+    (root / "fake_slow.py").write_text(FAKE_SLOW)
+    config = root / ".delegate" / "config.toml"
+    config.write_text(config.read_text() + textwrap.dedent(f"""
+        [workers.slow]
+        driver = "generic"
+        command = ["{PY}", "fake_slow.py"]
+        """))
+    (root / ".gitignore").write_text((root / ".gitignore").read_text() + "*.times\nfake_slow.py\n")
+
+
+def slow_spec(root, name, scope, writes):
+    spec = root / ".plan" / f"{name}.md"
+    spec.parent.mkdir(exist_ok=True)
+    body = "\n".join(f"WRITE: {path} {text}" for path, text in writes)
+    spec.write_text(f"# {name}\n\n## Scope\n" + "".join(f"- `{p}`\n" for p in scope)
+                    + f"\n## Out of scope\n- rest\n\n## Spec\n{body}\n\n## Verify\nnone\n")
+    return spec
+
+
+def times(root, task_id):
+    start, end = map(float, (root / f"{task_id}.times").read_text().split())
+    return start, end
+
+
+def test_parallel_runs_disjoint_scopes_together(project):
+    add_slow_worker(project)
+    board(project, "add", str(slow_spec(project, "a", ["a.txt"], [("a.txt", "a")])), "--worker", "slow")
+    board(project, "add", str(slow_spec(project, "b", ["b.txt"], [("b.txt", "b")])), "--worker", "slow")
+    board(project, "add", str(slow_spec(project, "a2", ["a.txt"], [("a.txt", "a2")])), "--worker", "slow")
+    board(project, "dispatch", "--parallel", "3")
+    a, b, a2 = (times(project, t) for t in ("T001", "T002", "T003"))
+    assert b[0] < a[1] and a[0] < b[1], "disjoint scopes should overlap in time"
+    assert a2[0] >= a[1], "a task sharing a scope must wait for the running one"
+    assert all(task(project, t)["status"] == "submitted" for t in ("T001", "T002", "T003"))
+
+
+def test_after_waits_for_dependency(project):
+    add_slow_worker(project)
+    board(project, "add", str(slow_spec(project, "a", ["a.txt"], [("a.txt", "a")])), "--worker", "slow")
+    board(project, "add", str(slow_spec(project, "b", ["b.txt"], [("b.txt", "b")])), "--worker", "slow",
+          "--after", "T001")
+    assert board(project, "add", str(slow_spec(project, "c", ["c.txt"], [])), "--after", "T009",
+                 check=False).returncode
+    board(project, "dispatch", "--parallel", "2")
+    assert times(project, "T002")[0] >= times(project, "T001")[1]
+
+
+def test_show_and_revert_are_limited_to_scope(project):
+    add_slow_worker(project)
+    spec = slow_spec(project, "a", ["mod.py"], [("mod.py", "def run(db_url=None): pass"), ("extra.txt", "x")])
+    board(project, "add", str(spec), "--worker", "slow")
+    board(project, "dispatch")
+    shown = board(project, "show", "T001").stdout
+    in_scope, _, outside = shown.partition("=== Changes outside the task's scope")
+    assert "+def run(db_url=None): pass" in in_scope and "extra.txt" not in in_scope
+    assert "extra.txt" in outside
+    assert "mod.py: + def run(db_url=None): pass" in shown  # signature lines section
+    assert "no 'Behaviour changes:' line" in shown
+    board(project, "revert", "T001")
+    assert not (project / "mod.py").exists() and (project / "extra.txt").exists()
+
+
+def test_board_runs_guard_after_verify(project):
+    spec = project / ".plan" / "t5.md"
+    spec.parent.mkdir(exist_ok=True)
+    spec.write_text("# Task 5: guard\n\n## Scope\n- `hello.txt`\n\n## Out of scope\n- rest\n\n"
+                    "## Verify\n```\ngit --version\n```\n\n## Guard\n```\ngit no-such-command\n```\n")
+    board(project, "add", str(spec))
+    board(project, "dispatch")
+    t = task(project, "T001")
+    assert t["verify"]["passed"] and not t["guard"]["passed"]
+    listed = board(project, "list").stdout
+    assert "verify ok" in listed and "guard FAIL" in listed
+    assert "=== Guard run by the board" in board(project, "show", "T001").stdout

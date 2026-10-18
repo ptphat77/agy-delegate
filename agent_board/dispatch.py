@@ -10,13 +10,18 @@ and retried with the hung command named in its brief.
 
 A process counts as the worker's own (not a command) if it existed while no tool was running.
 This covers launcher shims (`claude.cmd` -> node) and helper servers the agent keeps.
+
+Parallel mode (`--parallel N`): up to N tasks run at once in the same working tree, but only
+tasks whose `## Scope` paths do not overlap; a task without parseable scope runs alone.
 """
 
 from __future__ import annotations
 
+import concurrent.futures
 import os
-import re
 import subprocess
+import sys
+import threading
 import time
 from pathlib import Path
 
@@ -25,8 +30,8 @@ import psutil
 from . import drivers
 from .drivers import Driver, RunState
 from .project import Project
-from .store import (CHANGES_REQUESTED, CLAIMABLE, IN_PROGRESS, PENDING, SUBMITTED, WORKER_FAILED,
-                    Store, now, read_json, retry)
+from .store import (CHANGES_REQUESTED, CLAIMABLE, IN_PROGRESS, OPEN, PENDING, SUBMITTED, WORKER_FAILED,
+                    Store, now, read_json, retry, scope_paths, scopes_overlap, section_commands)
 
 POLL_S = float(os.environ.get("BOARD_POLL_S", 5))  # tests shorten it
 STALE_S = 90  # a dispatcher silent for this long is considered dead
@@ -59,6 +64,15 @@ def dispatcher_state(store: Store) -> dict | None:
     return state if time.time() - state.get("last_seen", 0) < STALE_S else None
 
 
+def slots(state: dict | None) -> list[dict]:
+    """The per-task states in a heartbeat (one per running task; empty when idle)."""
+    if not state:
+        return []
+    if "slots" in state:
+        return [s for _, s in sorted(state["slots"].items())]
+    return [state] if state.get("task") else []  # heartbeat written by an older dispatcher
+
+
 # ---------------------------------------------------------------- processes
 
 def descendants(pid: int) -> list[psutil.Process]:
@@ -87,10 +101,12 @@ def kill_procs(procs: list[psutil.Process]) -> None:
 
 def verify_commands(spec: str) -> list[str]:
     """The command lines in the fenced block(s) of the spec's `## Verify` section."""
-    match = re.search(r"^##\s+Verify\b[^\n]*\n(.*?)(?=^##\s|\Z)", spec, re.M | re.S)
-    blocks = re.findall(r"^```[^\n]*\n(.*?)^```", match.group(1), re.M | re.S) if match else []
-    lines = [line.strip() for block in blocks for line in block.splitlines()]
-    return [line for line in lines if line and not line.startswith(("#", "<"))]
+    return section_commands(spec, "Verify")
+
+
+def guard_commands(spec: str, configured: list[str] | None) -> list[str]:
+    """`board.guard` from config followed by the spec's own `## Guard` block, without duplicates."""
+    return list(dict.fromkeys([*(configured or []), *section_commands(spec, "Guard")]))
 
 
 def verify_shell(conf: list[str] | None) -> list[str]:
@@ -99,12 +115,47 @@ def verify_shell(conf: list[str] | None) -> list[str]:
     return ["powershell", "-NoProfile", "-NonInteractive", "-Command"] if os.name == "nt" else ["sh", "-c"]
 
 
+def child_env(base: dict[str, str] | None = None) -> dict[str, str]:
+    """Environment for workers and Verify: without the board's own `uv run --script` venv.
+
+    Otherwise every `uv run` in the project warns that VIRTUAL_ENV does not match its `.venv`.
+    A VIRTUAL_ENV the user set (pointing elsewhere) is kept.
+    """
+    env = dict(os.environ if base is None else base)
+    venv = env.get("VIRTUAL_ENV")
+    if venv:
+        try:
+            same = Path(venv).resolve() == Path(sys.prefix).resolve()
+        except OSError:
+            same = False
+        if same:
+            env.pop("VIRTUAL_ENV")
+    return env
+
+
 # ---------------------------------------------------------------- one task
 
 class Dispatcher:
-    def __init__(self, project: Project, store: Store, task_timeout: int, idle_timeout: float):
+    def __init__(self, project: Project, store: Store, task_timeout: int, idle_timeout: float,
+                 parallel: int = 1):
         self.project, self.store = project, store
         self.task_timeout, self.idle_timeout = task_timeout, idle_timeout
+        self.parallel = max(1, parallel)
+        self._slots: dict[str, dict] = {}       # task id -> its heartbeat state
+        self._beat_lock = threading.Lock()
+        self._guard_lock = threading.Lock()     # Guard commands are broad: never two at once
+
+    # -- heartbeat
+
+    def beat(self, task_id: str | None = None, state: dict | None = None) -> None:
+        """Record one slot's state (None removes the slot) and write the heartbeat file."""
+        with self._beat_lock:
+            if task_id is not None:
+                if state is None:
+                    self._slots.pop(task_id, None)
+                else:
+                    self._slots[task_id] = dict(state)
+            heartbeat(self.store, {"slots": dict(self._slots), "parallel": self.parallel})
 
     def worker(self, task: dict) -> tuple[Driver, list[str]]:
         name = self.store.worker_of(task)
@@ -114,14 +165,25 @@ class Dispatcher:
             raise SystemExit(f"Worker '{name}' not found. Install: {driver.install_hint}")
         return driver, exe
 
-    def claim(self, skip_workers: set[str]) -> dict | None:
+    def claim(self, skip_workers: set[str], running: dict[str, list[str]] | None = None) -> dict | None:
+        """Next task to run, or None. `running` maps the ids of tasks already running to their scopes;
+        a task is only claimed if its scope overlaps none of them and its `after` tasks are done."""
+        running = running or {}
         tasks = self.store.all()
+        by_id = {t["id"]: t for t in tasks}
+
+        def fits(task: dict) -> bool:
+            if any(by_id.get(dep, {}).get("status") in OPEN for dep in task.get("after") or []):
+                return False
+            scope = scope_paths(task["spec"])
+            return not any(scopes_overlap(scope, other) for other in running.values())
+
         for task in tasks:
-            if task["status"] == IN_PROGRESS:  # left over by a dispatcher that died
-                return task
+            if task["status"] == IN_PROGRESS and task["id"] not in running and fits(task):
+                return task  # left over by a dispatcher that died, or a retry
         for status in CLAIMABLE:
             for task in tasks:
-                if task["status"] == status and self.store.worker_of(task) not in skip_workers:
+                if task["status"] == status and self.store.worker_of(task) not in skip_workers and fits(task):
                     task.update(status=IN_PROGRESS, claimed=now(), base_tree=self.store.snapshot(), attempt=1)
                     self.store.save(task)
                     return task
@@ -138,7 +200,7 @@ class Dispatcher:
         model = drivers.resolve_model(conf, task.get("model"))
         cmd = driver.build(exe, model, self.task_timeout, brief_file)
         idle_min = task.get("idle_timeout") or self.idle_timeout
-        env = {**os.environ, **(conf.get("env") or {}), "BOARD_WORKER": "1", "BOARD_TASK": task["id"]}
+        env = {**child_env(), **(conf.get("env") or {}), "BOARD_WORKER": "1", "BOARD_TASK": task["id"]}
 
         out_path, err_path = stem.with_suffix(".out.log"), stem.with_suffix(".err.log")
         st = RunState()
@@ -176,7 +238,7 @@ class Dispatcher:
                 if st.step != state["step"]:
                     state["recent"] = [*state["recent"], f"{fmt(time.time() - started)} {st.step}"][-5:]
                 state.update(step=st.step, worker_pids=sorted(own))
-                heartbeat(store, state)
+                self.beat(task["id"], state)
                 try:
                     proc.wait(timeout=POLL_S)
                     exited = True
@@ -240,20 +302,17 @@ class Dispatcher:
         store.save(task)
         return "done"
 
-    def verify(self, task: dict) -> None:
-        """Run the spec's Verify commands on the submitted tree and record the evidence in the task."""
-        lines = verify_commands(task["spec"]) if self.project.board["verify"] else []
-        if not lines:
-            task.pop("verify", None)
-            self.store.save(task)
-            return
+    # -- verify / guard
+
+    def run_commands(self, task: dict, lines: list[str], label: str) -> dict:
+        """Run command lines from the repo root; return {passed, at, commands} for the task JSON."""
         shell = verify_shell(self.project.board.get("verify_shell"))
-        env = {k: v for k, v in os.environ.items() if not k.startswith("BOARD_")}
+        env = {k: v for k, v in child_env().items() if not k.startswith("BOARD_")}
         stem = self.store.dir / f"{task['id']}-r{len(task['feedback']) + 1}"
         results = []
-        heartbeat(self.store, {"task": task["id"], "worker": "verify", "attempt": task["attempt"],
-                               "started": time.time(), "last_activity": time.time(), "step": "running Verify"})
-        with open(stem.with_suffix(".verify.log"), "wb") as log:
+        self.beat(task["id"], {"task": task["id"], "worker": label.lower(), "attempt": task["attempt"],
+                               "started": time.time(), "last_activity": time.time(), "step": f"running {label}"})
+        with open(stem.with_suffix(f".{label.lower()}.log"), "wb") as log:
             for line in lines:
                 log.seek(0, os.SEEK_END)  # the previous command wrote through its own handle
                 log.write(f"$ {line}\n".encode())
@@ -271,30 +330,67 @@ class Dispatcher:
                     f.seek(start)
                     output = f.read().decode("utf-8", errors="replace").strip().splitlines()
                 results.append({"command": line, "exit": code, "output": "\n".join(output[-15:])})
-        task["verify"] = {"passed": all(r["exit"] == 0 for r in results), "at": now(), "commands": results}
+        return {"passed": all(r["exit"] == 0 for r in results), "at": now(), "commands": results}
+
+    def verify(self, task: dict) -> None:
+        """Run the spec's Verify commands, then the Guard commands, on the submitted tree and
+        record the evidence in the task."""
+        enabled = self.project.board["verify"]
+        lines = verify_commands(task["spec"]) if enabled else []
+        if lines:
+            task["verify"] = self.run_commands(task, lines, "Verify")
+        else:
+            task.pop("verify", None)
+        guard = guard_commands(task["spec"], self.project.board.get("guard")) if enabled else []
+        if guard:
+            with self._guard_lock:
+                task["guard"] = self.run_commands(task, guard, "Guard")
+        else:
+            task.pop("guard", None)
         self.store.save(task)
+
+    # -- loop
+
+    def process(self, task: dict) -> tuple[str, str]:
+        """Run the task until it is done, retried or out of quota; returns (worker name, outcome)."""
+        name = self.store.worker_of(task)
+        try:
+            driver, exe = self.worker(task)
+            print(f"{now()} {task['id']} [{name}] attempt {task['attempt']}: {task['title']}", flush=True)
+            outcome = self.finish(task, driver, *self.run(task, driver, exe))
+            print(f"{now()} {task['id']} -> {self.store.load(task['id'])['status']}", flush=True)
+            return name, outcome
+        finally:
+            self.beat(task["id"], None)
 
     def loop(self, watch: bool) -> list[str]:
         """Work through open tasks; returns the workers that ran out of quota."""
         exhausted: set[str] = set()
-        heartbeat(self.store, {"task": None})
+        running: dict[str, tuple[concurrent.futures.Future, list[str]]] = {}
+        self.beat()
         try:
-            while True:
-                task = self.claim(exhausted)
-                if task is None:
+            with concurrent.futures.ThreadPoolExecutor(self.parallel, thread_name_prefix="board") as pool:
+                while True:
+                    for task_id, (future, _) in list(running.items()):
+                        if future.done():
+                            del running[task_id]
+                            name, outcome = future.result()
+                            if outcome == "quota":
+                                print(f"{now()} worker '{name}' is out of quota; its tasks wait", flush=True)
+                                exhausted.add(name)
+                    while len(running) < self.parallel:
+                        task = self.claim(exhausted, {tid: scope for tid, (_, scope) in running.items()})
+                        if task is None:
+                            break
+                        running[task["id"]] = (pool.submit(self.process, task), scope_paths(task["spec"]))
+                    if running:
+                        concurrent.futures.wait([f for f, _ in running.values()], timeout=POLL_S,
+                                                return_when=concurrent.futures.FIRST_COMPLETED)
+                        continue
                     if not watch:
                         break
-                    heartbeat(self.store, {"task": None})
+                    self.beat()
                     time.sleep(POLL_S)
-                    continue
-                name = self.store.worker_of(task)
-                driver, exe = self.worker(task)
-                print(f"{now()} {task['id']} [{name}] attempt {task['attempt']}: {task['title']}", flush=True)
-                outcome = self.finish(task, driver, *self.run(task, driver, exe))
-                print(f"{now()} {task['id']} -> {self.store.load(task['id'])['status']}", flush=True)
-                if outcome == "quota":
-                    print(f"{now()} worker '{name}' is out of quota; its tasks wait", flush=True)
-                    exhausted.add(name)
         finally:
             try:
                 retry(lambda: lock_path(self.store).unlink(missing_ok=True))

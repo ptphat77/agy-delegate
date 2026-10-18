@@ -22,6 +22,8 @@ DEFAULTS: dict = {
         "idle_timeout": 10,        # minutes without worker output before its command counts as hung
         "attempts": 2,             # fresh worker processes per round before the task fails
         "verify": True,            # run the spec's Verify commands after a report and record the result
+        "guard": [],               # broader commands run after Verify for every task (e.g. the full test suite)
+        "parallel": 1,             # tasks run at once when their Scopes do not overlap (`dispatch --parallel`)
     },
     "lead": {"agents": []},
     "workers": {},

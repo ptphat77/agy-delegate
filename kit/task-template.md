@@ -23,6 +23,12 @@ Commands that must pass (run from the repo root; the board reruns each line of t
 <targeted test command, quiet flags>
 ```
 
+## Guard (optional)
+Broader commands the board runs after Verify, e.g. the subproject's whole test suite (also `board.guard` in config):
+```
+<broad check command>
+```
+
 ## Done when
 - <checkable criterion>
 - <checkable criterion>

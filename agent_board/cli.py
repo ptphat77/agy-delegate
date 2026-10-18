@@ -11,17 +11,21 @@ import time
 from pathlib import Path
 
 from . import drivers, install
-from .dispatch import Dispatcher, commands, dispatcher_state, fmt, kill_procs, verify_commands
+from .dispatch import Dispatcher, commands, dispatcher_state, fmt, kill_procs, slots, verify_commands
 from .project import KIT_DIR, Project, load
-from .store import ACCEPTED, CHANGES_REQUESTED, CLAIMABLE, OPEN, PENDING, REVERTED, Store, now
+from .store import (ACCEPTED, CHANGES_REQUESTED, CLAIMABLE, OPEN, PENDING, REVERTED, Store, now,
+                    scope_paths)
+
+# A line declaring a function or class (Python, JS/TS): changing one changes a public API
+SIGNATURE = re.compile(r"^\s*((async\s+)?def |class |(export\s+)?(default\s+)?(async\s+)?function |export\s+(const|class) )")
 
 USAGE = """\
 lead:
-  board add <spec.md> [--worker W] [--model M] [--title T] [--idle-timeout MIN]
-  board dispatch [--watch] [--task-timeout MIN] [--idle-timeout MIN]
+  board add <spec.md> [--worker W] [--model M] [--title T] [--idle-timeout MIN] [--after T001,T002]
+  board dispatch [--watch] [--parallel N] [--task-timeout MIN] [--idle-timeout MIN]
   board wait [--timeout S]          block until no task is open (or no dispatcher is running)
-  board list | show <id> | accept <id> | reject <id> <feedback.md> | revert <id> | requeue <id>
-  board status | inspect | kill-cmd
+  board list | show <id> | accept <id> | reject <id> <feedback.md> | revert <id> [--all] | requeue <id>
+  board status | inspect | kill-cmd [<id>]
   board archive <name>              move the board to <plan_dir>/<name>/board when a feature is done
 setup:
   board init [project] [--lead claude|antigravity|codex|gemini ...] [--worker W] [--mode vendor|link]
@@ -51,12 +55,19 @@ def cmd_add(project: Project, store: Store, args: argparse.Namespace) -> None:
               file=sys.stderr)
     elif not verify_commands(spec):
         print("warning: ## Verify has no fenced command block, so the board cannot run it", file=sys.stderr)
-    existing = [int(t["id"].lstrip("T")) for t in store.all()]
+    if not scope_paths(spec):
+        print("warning: ## Scope names no `path` in its first bullet list, so this task never runs in parallel "
+              "and `show` diffs the whole tree", file=sys.stderr)
+    known = {t["id"] for t in store.all()}
+    after = [a.strip().upper() for a in (args.after or "").split(",") if a.strip()]
+    if unknown := [a for a in after if a not in known]:
+        raise SystemExit(f"--after: no task {', '.join(unknown)}")
+    existing = [int(t.lstrip("T")) for t in known]
     task_id = f"T{max(existing, default=0) + 1:03d}"
     store.save({
         "id": task_id, "title": title, "spec_file": str(spec_file), "spec": spec, "worker": worker,
-        "model": args.model, "idle_timeout": args.idle_timeout, "status": PENDING, "created": now(),
-        "feedback": [], "reports": [],
+        "model": args.model, "idle_timeout": args.idle_timeout, "after": after, "status": PENDING,
+        "created": now(), "feedback": [], "reports": [],
     })
     print(task_id)
 
@@ -68,7 +79,8 @@ def cmd_dispatch(project: Project, store: Store, args: argparse.Namespace) -> No
     if dispatcher_state(store):
         raise SystemExit("Another dispatcher is already running (see `board status`).")
     dispatcher = Dispatcher(project, store, args.task_timeout or project.board["task_timeout"],
-                            args.idle_timeout or project.board["idle_timeout"])
+                            args.idle_timeout or project.board["idle_timeout"],
+                            args.parallel or project.board.get("parallel", 1))
     for task in store.all():  # fail before claiming anything if a needed worker CLI is missing
         if task["status"] in OPEN:
             dispatcher.worker(task)
@@ -78,56 +90,69 @@ def cmd_dispatch(project: Project, store: Store, args: argparse.Namespace) -> No
         raise SystemExit(f"Out of quota: {', '.join(exhausted)}. Their tasks wait; run dispatch again later.")
 
 
+def print_slot(slot: dict) -> None:
+    t = time.time()
+    print(f"  {slot['task']} [{slot.get('worker')}] attempt {slot['attempt']}, {fmt(t - slot['started'])}")
+    print(f"    last step: {slot['step']}")
+    for step in slot.get("recent", [])[:-1]:
+        print(f"      earlier: {step}")
+    print(f"    no activity for: {fmt(t - slot['last_activity'])}")
+
+
 def cmd_status(project: Project, store: Store, _: argparse.Namespace) -> None:
     state = dispatcher_state(store)
+    running = slots(state)
     if state is None:
         print("dispatcher: not running")
-    elif not state.get("task"):
+    elif not running:
         print("dispatcher: running, idle (no open task)")
     else:
-        t = time.time()
-        print(f"dispatcher: running, {state['task']} [{state.get('worker')}] attempt {state['attempt']}, "
-              f"{fmt(t - state['started'])}")
-        print(f"  last step: {state['step']}")
-        for step in state.get("recent", [])[:-1]:
-            print(f"    earlier: {step}")
-        print(f"  no activity for: {fmt(t - state['last_activity'])}")
+        print(f"dispatcher: running {len(running)} task(s) (parallel {state.get('parallel', 1)})")
+        for slot in running:
+            print_slot(slot)
 
 
 def cmd_inspect(project: Project, store: Store, args: argparse.Namespace) -> None:
     cmd_status(project, store, args)
-    state = dispatcher_state(store)
-    if not state or not state.get("worker_pid"):
-        return
-    procs = commands(state)
-    if not procs:
-        print("  no command running (the model itself is working)")
-        return
     cpu = lambda p: sum(p.cpu_times()[:2])
-    before = {}
-    for p in procs:
-        try:
-            before[p.pid] = cpu(p)
-        except Exception:
-            pass
-    time.sleep(2)
-    for p in procs:
-        try:
-            used = cpu(p) - before[p.pid]
-            line = " ".join(p.cmdline())[:150]
-            print(f"  pid {p.pid} {p.name()} up {fmt(time.time() - p.create_time())}, "
-                  f"cpu {'busy' if used > 0.05 else 'idle'} ({used:.2f}s in 2s): {line}")
-        except Exception:
-            pass
+    for slot in slots(dispatcher_state(store)):
+        if not slot.get("worker_pid"):
+            continue
+        procs = commands(slot)
+        print(f"  {slot['task']}:")
+        if not procs:
+            print("    no command running (the model itself is working)")
+            continue
+        before = {}
+        for p in procs:
+            try:
+                before[p.pid] = cpu(p)
+            except Exception:
+                pass
+        time.sleep(2)
+        for p in procs:
+            try:
+                used = cpu(p) - before[p.pid]
+                line = " ".join(p.cmdline())[:150]
+                print(f"    pid {p.pid} {p.name()} up {fmt(time.time() - p.create_time())}, "
+                      f"cpu {'busy' if used > 0.05 else 'idle'} ({used:.2f}s in 2s): {line}")
+            except Exception:
+                pass
 
 
-def cmd_kill_cmd(project: Project, store: Store, _: argparse.Namespace) -> None:
-    state = dispatcher_state(store)
-    procs = commands(state) if state else []
+def cmd_kill_cmd(project: Project, store: Store, args: argparse.Namespace) -> None:
+    running = [s for s in slots(dispatcher_state(store)) if s.get("worker_pid")]
+    if args.id:
+        running = [s for s in running if s["task"] == args.id.upper()]
+    elif len(running) > 1:
+        raise SystemExit(f"Several tasks are running ({', '.join(s['task'] for s in running)}); "
+                         "name one: board kill-cmd <id>")
+    procs = commands(running[0]) if running else []
     if not procs:
         raise SystemExit("No worker command is running.")
     kill_procs(procs)
-    print(f"Killed {len(procs)} process(es) of {state['task']}; the worker sees the command fail and continues.")
+    print(f"Killed {len(procs)} process(es) of {running[0]['task']}; "
+          "the worker sees the command fail and continues.")
 
 
 def cmd_list(project: Project, store: Store, _: argparse.Namespace) -> None:
@@ -135,25 +160,68 @@ def cmd_list(project: Project, store: Store, _: argparse.Namespace) -> None:
         tokens = sum(u.get("total_tokens", 0) for u in t.get("usage", []))
         worker = store.worker_of(t)
         verify = {True: "verify ok", False: "verify FAIL"}.get((t.get("verify") or {}).get("passed"), "")
+        guard = {True: "guard ok", False: "guard FAIL"}.get((t.get("guard") or {}).get("passed"), "")
         print(f"{t['id']}  {t['status']:<18} {worker:<8} round {len(t['feedback']) + 1}  {tokens:>9,} tok  "
-              f"{verify:<11}  {t['title']}")
+              f"{verify:<11}  {guard:<10}  {t['title']}")
+
+
+def signature_changes(diff: str) -> list[str]:
+    """`file: -/+ line` for each changed function/class declaration outside test files."""
+    found, path = [], ""
+    for line in diff.splitlines():
+        if line.startswith("+++ "):
+            path = line[4:].removeprefix("b/")
+            continue
+        if line.startswith(("--- ", "diff ", "@@")) or line[:1] not in ("+", "-"):
+            continue
+        name = path.rsplit("/", 1)[-1]
+        if "/test" in f"/{path}" or name.startswith("test_") or ".test." in name or ".spec." in name:
+            continue
+        if SIGNATURE.match(line[1:]):
+            found.append(f"{path}: {line[0]} {line[1:].strip()}")
+    return found
+
+
+def scope_pathspec(paths: list[str]) -> list[str]:
+    return [f":(glob){p}" if any(c in p for c in "*?[") else p for p in paths]
 
 
 def cmd_show(project: Project, store: Store, args: argparse.Namespace) -> None:
     task = store.load(args.id)
     print(f"{task['id']}  {task['status']}  [{store.worker_of(task)}]  {task['title']}")
     if task["reports"]:
-        print("\n=== Latest report\n" + task["reports"][-1])
-    if task.get("verify"):
-        v = task["verify"]
-        print(f"\n=== Verify run by the board at {v['at']}: {'PASSED' if v['passed'] else 'FAILED'}")
-        for r in v["commands"]:
-            print(f"$ {r['command']}  (exit {r['exit']})\n{r['output']}")
-    if task.get("result_tree"):
-        first_base = task.get("first_base_tree") or task["base_tree"]
-        print("\n=== Changes made by the worker (all rounds)")
-        print(store.git("diff", "--stat", first_base, task["result_tree"]))
-        print(store.git("diff", first_base, task["result_tree"]))
+        report = task["reports"][-1]
+        print("\n=== Latest report\n" + report)
+        if report.startswith("WORKER REPORT") and "Behaviour changes:" not in report:
+            print("warning: the report has no 'Behaviour changes:' line; check the signature lines below")
+    for key, label in (("verify", "Verify"), ("guard", "Guard")):
+        if task.get(key):
+            v = task[key]
+            print(f"\n=== {label} run by the board at {v['at']}: {'PASSED' if v['passed'] else 'FAILED'}")
+            for r in v["commands"]:
+                print(f"$ {r['command']}  (exit {r['exit']})\n{r['output']}")
+    if not task.get("result_tree"):
+        return
+    trees = (task.get("first_base_tree") or task["base_tree"], task["result_tree"])
+    scope = scope_pathspec(scope_paths(task["spec"]))
+    outside = ""
+    if scope:
+        print("\n=== Changes made by the worker in its scope (all rounds)")
+        print(store.git("diff", "--stat", *trees, "--", *scope))
+        diff = store.git("diff", *trees, "--", *scope)
+        outside = store.git("diff", "--stat", *trees, "--", ".", *(f":(exclude){p}" for p in scope))
+    else:
+        print("\n=== Changes in the tree while the task ran (all rounds; the spec names no scope)")
+        print(store.git("diff", "--stat", *trees))
+        diff = store.git("diff", *trees)
+    changed = signature_changes(diff)
+    if changed:
+        print("=== Signature lines changed (compare with the report's 'Behaviour changes')")
+        print("\n".join(changed) + "\n")
+    print(diff)
+    if outside.strip():
+        print("=== Changes outside the task's scope (the lead, another task, or a scope violation)")
+        print(outside)
 
 
 def cmd_accept(project: Project, store: Store, args: argparse.Namespace) -> None:
@@ -185,13 +253,19 @@ def cmd_requeue(project: Project, store: Store, args: argparse.Namespace) -> Non
 
 
 def cmd_revert(project: Project, store: Store, args: argparse.Namespace) -> None:
-    """Undo the worker's changes to the working tree (all rounds) and drop the task."""
+    """Undo the worker's changes to the working tree (all rounds) and drop the task.
+
+    Only paths in the task's scope are reverted, so edits the lead or a parallel task made
+    elsewhere survive; --all reverts every change made while the task ran.
+    """
     task = store.load(args.id)
     if not task.get("result_tree"):
         raise SystemExit(f"{task['id']} has no submitted changes")
     first_base = task.get("first_base_tree") or task["base_tree"]
     patch = store.dir / f"{task['id']}.revert.patch"
-    store.git("diff", "--binary", f"--output={patch}", first_base, task["result_tree"])
+    scope = [] if args.all else scope_pathspec(scope_paths(task["spec"]))
+    store.git("diff", "--binary", f"--output={patch}", first_base, task["result_tree"],
+              *(["--", *scope] if scope else []))
     if patch.stat().st_size:
         store.git("apply", "-R", str(patch))
     patch.unlink()
@@ -264,14 +338,21 @@ def main() -> None:
     p.add_argument("--model", help="model alias from the worker's `models` table, or a model id")
     p.add_argument("--title")
     p.add_argument("--idle-timeout", type=float, help="minutes without worker output before its command counts as hung")
+    p.add_argument("--after", help="comma-separated task ids that must be finished (not open) before this one starts")
     p = sub.add_parser("dispatch")
     p.add_argument("--watch", action="store_true", help="keep waiting for new tasks instead of exiting when idle")
+    p.add_argument("--parallel", type=int,
+                   help="tasks run at once when their scopes do not overlap (default: board.parallel)")
     p.add_argument("--task-timeout", type=int, help="minutes before a worker is killed")
     p.add_argument("--idle-timeout", type=float, help="default minutes without output before a command counts as hung")
-    for name in ("status", "inspect", "kill-cmd", "list", "doctor"):
+    for name in ("status", "inspect", "list", "doctor"):
         sub.add_parser(name)
-    for name in ("show", "accept", "revert"):
+    sub.add_parser("kill-cmd").add_argument("id", nargs="?", help="task whose command to kill (needed when several run)")
+    for name in ("show", "accept"):
         sub.add_parser(name).add_argument("id")
+    p = sub.add_parser("revert")
+    p.add_argument("id")
+    p.add_argument("--all", action="store_true", help="also revert changes outside the task's scope")
     p = sub.add_parser("requeue")
     p.add_argument("id")
     p.add_argument("--worker", help="hand the task to a different worker")
