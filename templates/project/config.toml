@@ -1,0 +1,41 @@
+# agy-delegate config for this project. `board doctor` shows the resolved settings.
+
+[board]
+dir = ".plan/board"          # task JSON + worker logs; must be git-ignored
+plan_dir = ".plan"           # where the lead writes specs and review feedback
+default_worker = "{{WORKER}}"
+task_timeout = 45            # minutes before a worker is killed
+idle_timeout = 10            # minutes without worker output before its command counts as hung
+attempts = 2                 # fresh worker processes per round before a task fails
+
+[lead]
+agents = [{{LEADS}}]         # informational; `board init --lead ...` writes their entry points
+
+# Workers. A worker named after a built-in driver (agy, claude, codex, gemini) needs no entry;
+# add one to set model aliases or override the command. Keys:
+#   driver       agy | claude | codex | gemini | generic   (default: the worker's name)
+#   command      executable (+ fixed args), string or list  (default: found on PATH)
+#   models       aliases for `board add --model <alias>`; `default` applies when none is given
+#   extra_args   appended to every run
+#   model_args   how the model is passed, "{model}" is replaced
+#   env          extra environment variables
+#   quota_markers  text in stderr/errors meaning "out of quota"
+
+[workers.agy]
+models = { small = "gemini-3.8-flash-low", heavy = "gemini-3.8-flash-high" }
+
+[workers.claude]
+models = { small = "haiku", default = "sonnet", heavy = "opus" }
+
+[workers.codex]
+models = {}
+
+[workers.gemini]
+models = {}
+
+# Any other CLI: stdout is read as plain text. "{brief_file}" passes the brief as a file,
+# otherwise it goes on stdin.
+# [workers.aider]
+# driver = "generic"
+# command = ["aider", "--yes-always", "--no-auto-commits", "--message-file", "{brief_file}"]
+# model_args = ["--model", "{model}"]

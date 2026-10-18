@@ -1,0 +1,31 @@
+# Worker rules (read before the task below)
+
+You are a headless worker. Nobody reads your messages while you work; a lead agent reviews only your diff and your final report. Never ask questions; if something is genuinely blocked, say so in the report. You are not the lead: never run the task board (`board.py`) or hand work to other agents.
+
+## Work silently (token budget)
+- Do not explain, plan, narrate or summarise between tool calls. Emit tool calls only, until the final report.
+- Every model turn re-sends the whole conversation, so turns are the main cost. Batch independent tool calls (reading several files, several searches) into the same turn instead of one per turn.
+- Read only what the task needs: the project rules below, the files under **Scope**, and the read-only references the spec lists. Open other docs only if the spec points to them or the task cannot be done without them.
+- Search before reading: locate code with grep, then view only the relevant line ranges of large files. Never re-read a file you have already read unless it changed.
+- Prefer one multi-part edit per file over many small edits. Do not rewrite whole files to change a few lines.
+- Run only the commands under **Verify**, with quiet flags. Do not run the full test suite unless Verify says so.
+
+## Rules
+1. Modify only the files and directories listed under **Scope**. If the task cannot be done without touching something outside scope, stop and explain it in the report instead.
+2. Never run `git commit`, `git push`, `git checkout`, `git switch`, `git reset`, `git stash`, `git restore`, or any branch operation. Leave all changes uncommitted.
+3. Match the style of the surrounding code. Do not reformat or refactor code outside the task.
+4. Run every command under **Verify** yourself and fix failures caused by your changes. Do not finish while a Verify command fails, unless the failure is outside your scope (then say so).
+5. Every command must finish on its own. Never run interactive or never-ending commands: dev servers, watch modes, REPLs, anything that waits for input, `docker compose up` without `-d`. Give network calls a timeout. A command that produces no output for several minutes is killed; if that happens, do not rerun it as is.
+
+## Final message
+Your final message is the report and nothing else, in this exact shape (no prose around it):
+
+```
+WORKER REPORT <task id>
+Files: <path>, <path>
+Verify: <command>
+<last 1-5 lines of its real output, verbatim>
+Notes: <only unfinished work, assumptions, or out-of-scope problems; "none" otherwise>
+```
+
+A report without real Verify output is sent back.

@@ -1,0 +1,143 @@
+"""End to end: init a throwaway git project, then run the vendored board with fake workers."""
+
+import json
+import os
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+
+KIT = Path(__file__).resolve().parents[1]
+PY = Path(sys.executable).as_posix()
+
+# Plain-text worker: edits the file named in the brief, prints a report (generic driver).
+FAKE_GENERIC = """
+import re, sys
+brief = sys.stdin.read()
+task = re.search(r"# Task id: (T\\d+)", brief).group(1)
+if "fix this first" in brief:
+    open("hello.txt", "a").write("fixed\\n")
+else:
+    open("hello.txt", "w").write("hello\\n")
+print("working")
+print(f"WORKER REPORT {task}\\nFiles: hello.txt\\nVerify: none\\nok\\nNotes: none")
+"""
+
+# stream-json worker in Claude Code's format whose shell command hangs until the board kills it.
+FAKE_CLAUDE = """
+import json, re, subprocess, sys, time
+brief = sys.stdin.read()
+task = re.search(r"# Task id: (T\\d+)", brief).group(1)
+emit = lambda e: print(json.dumps(e), flush=True)
+emit({"type": "system", "subtype": "init"})
+time.sleep(2)
+emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {"command": "sleep forever"}}]}})
+code = subprocess.run([sys.executable, "-c", "import time; time.sleep(600)"]).returncode
+emit({"type": "user", "message": {"content": [{"type": "tool_result", "content": f"exit {code}"}]}})
+open("out.txt", "w").write(f"exit {code}\\n")
+emit({"type": "result", "subtype": "success", "result": f"WORKER REPORT {task}\\nFiles: out.txt\\nNotes: none",
+      "usage": {"input_tokens": 10, "output_tokens": 5}})
+"""
+
+
+def run(cwd, *args, check=True, env=None):
+    result = subprocess.run([sys.executable, *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8",
+                            env={**os.environ, "BOARD_POLL_S": "0.5", **(env or {})})
+    if check and result.returncode:
+        raise AssertionError(f"{args} failed:\n{result.stdout}\n{result.stderr}")
+    return result
+
+
+@pytest.fixture
+def project(tmp_path):
+    root = tmp_path / "proj"
+    root.mkdir()
+    for args in (["init", "-q", "-b", "main"], ["config", "user.email", "t@t"], ["config", "user.name", "t"]):
+        subprocess.run(["git", *args], cwd=root, check=True)
+    (root / "README.md").write_text("x\n")
+    subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=root, check=True)
+    (root / "fake_generic.py").write_text(FAKE_GENERIC)
+    (root / "fake_claude.py").write_text(FAKE_CLAUDE)
+    out = run(root, str(KIT / "board.py"), "init", "--lead", "claude", "--lead", "antigravity", "--lead", "codex",
+              "--worker", "fake").stdout
+    assert ".delegate/kit/" in out
+    config = root / ".delegate" / "config.toml"
+    config.write_text(config.read_text() + textwrap.dedent(f"""
+        [workers.fake]
+        driver = "generic"
+        command = ["{PY}", "fake_generic.py"]
+
+        [workers.fakeclaude]
+        driver = "claude"
+        command = ["{PY}", "fake_claude.py"]
+        model_args = []
+        """))
+    subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-qm", "board"], cwd=root, check=True)
+    return root
+
+
+def board(root, *args, **kw):
+    return run(root, ".delegate/kit/board.py", *args, **kw)
+
+
+def task(root, task_id):
+    return json.loads((root / ".plan" / "board" / f"{task_id}.json").read_text(encoding="utf-8"))
+
+
+def test_init_writes_lead_entry_points(project):
+    skill = (project / ".claude/skills/delegate/SKILL.md").read_text()
+    assert "uv run -q --script .delegate/kit/board.py" in skill and "agy-delegate:generated" in skill
+    assert (project / ".agents/workflows/worker.md").exists()
+    assert "agy-delegate:start" in (project / "AGENTS.md").read_text()
+    assert "/.plan/" in (project / ".gitignore").read_text()
+    # Re-running keeps project files and does not duplicate the AGENTS.md block.
+    (project / ".delegate/lead-policy.md").write_text("mine")
+    board(project, "init", "--lead", "codex")
+    assert (project / ".delegate/lead-policy.md").read_text() == "mine"
+    assert (project / "AGENTS.md").read_text().count("agy-delegate:start") == 1
+    assert "fake" in board(project, "doctor").stdout
+
+
+def test_dispatch_review_cycle(project):
+    spec = project / ".plan" / "t1.md"
+    spec.parent.mkdir(exist_ok=True)
+    spec.write_text("# Task 1: say hello\nWrite hello.txt\n")
+    assert board(project, "add", str(spec)).stdout.strip() == "T001"
+    board(project, "dispatch")
+    t = task(project, "T001")
+    assert t["status"] == "submitted" and t["worker"] == "fake"
+    shown = board(project, "show", "T001").stdout
+    assert "WORKER REPORT T001" in shown and "+hello" in shown and ".plan" not in shown.split("=== Changes")[1]
+
+    fb = project / ".plan" / "fb.md"
+    fb.write_text("add a line\n")
+    board(project, "reject", "T001", str(fb))
+    board(project, "dispatch")
+    assert task(project, "T001")["status"] == "submitted"
+    assert "+fixed" in board(project, "show", "T001").stdout
+
+    board(project, "revert", "T001")
+    assert not (project / "hello.txt").exists()
+    assert board(project, "wait", "--timeout", "5").returncode == 0
+
+
+def test_hung_command_is_killed_and_worker_continues(project):
+    spec = project / ".plan" / "t2.md"
+    spec.parent.mkdir(exist_ok=True)
+    spec.write_text("# Task 2: hang\n")
+    board(project, "add", str(spec), "--worker", "fakeclaude", "--idle-timeout", "0.05")
+    board(project, "dispatch")
+    t = task(project, "T001")
+    assert t["status"] == "submitted", t
+    assert t["hung_commands"] == ["Bash sleep forever"]
+    assert t["usage"][0]["total_tokens"] == 15
+    assert (project / "out.txt").exists()
+
+
+def test_worker_cannot_use_board(project):
+    r = board(project, "add", "x.md", check=False, env={"BOARD_WORKER": "1"})
+    assert r.returncode and "for the lead" in r.stderr

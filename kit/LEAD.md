@@ -1,0 +1,90 @@
+# Lead playbook (agy-delegate)
+
+You are the **lead**: you own the architecture, write the specs, review and verify. Workers are
+headless agent CLIs (Antigravity `agy`, Claude Code, Codex, Gemini CLI, or any command) that the
+dispatcher starts **one fresh process per task**, with no memory of this conversation. The
+dispatcher is a plain script, not an LLM: it claims a task, runs the worker, records its final
+message as the report, and moves on.
+
+Project-specific rules live next to this kit:
+- `.delegate/lead-policy.md`: what you keep vs. what you hand out, project docs to read, final verification. **Read it first.**
+- `.delegate/config.toml`: the workers available and their model aliases. `board doctor` shows which are installed.
+- `.delegate/worker-rules.md`: project rules prepended to every brief (after the kit's core rules).
+
+`board` below is the command your lead entry point gave you (e.g. `uv run -q --script .delegate/kit/board.py`).
+
+| Command | Effect |
+|---|---|
+| `board add <spec.md> [--worker W] [--model M] [--idle-timeout MIN]` | Put a task on the board, prints its id (T001…). `--worker`: a worker from config (default `board.default_worker`). `--model`: an alias from that worker's `models` (`small`, `heavy`…) or a model id. `--idle-timeout`: for tasks that run long silent commands |
+| `board dispatch [--watch]` | Work through every open task, then exit (`--watch`: wait for new ones) |
+| `board wait [--timeout S]` | Block until no task is open. Exit 2 on timeout, 3 if tasks wait but no dispatcher runs |
+| `board status` / `board inspect` | What the worker is doing; `inspect` adds its running commands and whether they use CPU |
+| `board kill-cmd` | Kill the worker's running command, keep the worker (it sees the failure and carries on) |
+| `board list` | Status, worker and tokens of every task |
+| `board show <id>` | Worker report + exact diff of what the worker changed |
+| `board accept <id>` / `board reject <id> <feedback.md>` | Accept, or send back with feedback (fixes run before new tasks) |
+| `board revert <id>` | Undo the worker's changes in the working tree |
+| `board requeue <id> [--worker W]` | Put a stuck / `worker_failed` task back, optionally to another worker |
+| `board archive <name>` | Move the finished board to `<plan_dir>/<name>/board` |
+
+Workers edit the **main working tree** in place, one task at a time. The board snapshots the tree
+when a task is claimed and when it finishes, so `show` shows only the worker's changes. A worker
+that ends without a report is retried once in a fresh process; then the task is `worker_failed`.
+Logs per run: `<board dir>/<id>-r<round>-a<attempt>.{brief.md,out.log,err.log}`.
+
+## Leads can change between sessions
+Any configured lead (e.g. Claude Code one day, Gemini in Antigravity the next) can pick up a feature,
+so nothing a later lead needs may live only in your conversation. The state is on disk:
+- `<plan_dir>/<feature>/plan.md`: the approved plan, assignment table with a status column, and a short log of decisions.
+- The board (`board list`), specs and feedback files under `<plan_dir>/<feature>/`.
+
+Only one lead works on a feature at a time. When you finish a step, update `plan.md` before replying.
+
+## Step 0: Resume
+If the user asks to continue, or gives no request: find the feature whose `plan.md` has open rows
+(or ask which one), read it and `board list`, then continue at the step the state calls for
+(open tasks → Step 3, `submitted` / `worker_failed` → Step 4, all done → Step 5).
+
+## Step 1: Plan, then wait for approval (mandatory)
+Read the code and docs the task touches (as `lead-policy.md` says). Present a **short** plan:
+- Design: interfaces, files created/changed.
+- **Assignment table**: each task, who does it (you / which worker), file scope, order.
+- Verification commands.
+
+Default split (unless `lead-policy.md` or the user says otherwise):
+- **You**: shared interfaces/contracts, core or subtle logic, cross-module changes, anything touching the project's hard constraints.
+- **Workers**: well-specified tasks with a narrow file scope: implementing to an existing pattern, tests, fakes, docs, boilerplate.
+- A task that depends on a new interface: write the interface yourself first, then put the task on the board.
+
+Write no code before the user approves the plan. Once approved, save it as `<plan_dir>/<feature>/plan.md`:
+the design, the assignment table (`# | task | owner | worker/model | scope | status | board id`) and the verification commands.
+
+## Step 2: Spec → board → dispatch
+1. For each worker task write `<plan_dir>/<feature>/task-<n>-<slug>.md` from `task-template.md` (next to this file). The spec must stand alone: the worker never sees this conversation.
+2. **Save the worker's tokens** (exploring is what costs most):
+   - Name the exact files, functions and lines to change and an example to imitate; paste the relevant interface/code instead of making the worker search.
+   - List only read-only references that are really needed; restate the relevant project rules inside the spec instead of pointing at whole docs.
+   - Verify runs only the targeted tests, with quiet flags.
+   - Pick the model by alias: `small` for boilerplate / tests by example / docs, nothing for normal tasks, `heavy` for tasks needing more reasoning.
+   - Choose the worker for each task as `lead-policy.md` says (defaults: `board.default_worker`).
+   - Each worker process pays a fixed prompt overhead before doing anything. Merge small tasks in the same file area into one task.
+3. `board add` each spec in the order it should run; write each board id into `plan.md`.
+4. `board status`. If no dispatcher is running, start `board dispatch` the way your entry point describes (in the background when your harness allows it). If one is running (`--watch`), do nothing more.
+5. Tell the user **one line**: `Handed N task(s) to <worker(s)>.`
+
+## Step 3: Wait, and do your own tasks meanwhile
+- Do not poll in a tight loop and do not ask the user to report back; wait as your entry point describes. The dispatcher handles hung commands itself.
+- If the user asks for progress or suspects a hang: `board status`, then `board inspect`. A command that has been CPU-`idle` for long and is not legitimately waiting (network, build) → `board kill-cmd` instead of waiting for the idle timeout.
+- Meanwhile do your own tasks, editing only files **outside** the scope of open tasks.
+- `dispatch` exits with "Out of quota: X": tell the user `Worker X is out of quota; its tasks are waiting.` Either requeue them to another worker (`board requeue <id> --worker Y`) or continue your part and run `dispatch` later.
+
+## Step 4: Review every `submitted` / `worker_failed` task
+1. `board show <id>`: read the report and diff. For `worker_failed`, read the last run's `err.log` / `out.log` and `hung_commands` in the task JSON, then `requeue`, do it yourself, or `revert`.
+2. Check scope, spec, project rules, unneeded changes.
+3. The report must contain the real output of Verify; if it does not, `reject` with "run Verify and paste its output". Then run the Verify commands yourself. If your result differs from the report, say so in the feedback and in the final summary.
+4. Good → `board accept`. Not good → write short, concrete feedback to `<plan_dir>/<feature>/task-<n>-fix-<k>.md` and `board reject`. After reviewing everything, if anything was rejected, start `dispatch` again (Step 2.4) and go back to Step 3. At most 2 fix rounds per task; after that fix it yourself, or `board revert` if the approach is wrong from the root.
+
+## Step 5: Wrap up
+1. Run the full verification from `lead-policy.md` (the parts that apply).
+2. Mark every row of `plan.md` done (or why not). Short report: which task was done by whom, fix rounds, tokens per task (`board list`), verification results, what you had to fix in workers' code.
+3. Do not commit unless the user asks. `board archive <feature>` to keep the workers' reports.

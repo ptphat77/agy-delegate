@@ -1,0 +1,85 @@
+"""Locate the project the board works on and load its `.delegate/config.toml`."""
+
+from __future__ import annotations
+
+import copy
+import os
+import subprocess
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+
+KIT_DIR = Path(__file__).resolve().parents[1]  # this checkout, or a copy vendored into a project
+DELEGATE_DIR = ".delegate"
+CONFIG_FILE = "config.toml"
+
+DEFAULTS: dict = {
+    "board": {
+        "dir": ".plan/board",      # task JSON and worker logs; must be git-ignored
+        "plan_dir": ".plan",       # where the lead writes specs and review feedback
+        "default_worker": "agy",
+        "task_timeout": 45,        # minutes before a worker is killed
+        "idle_timeout": 10,        # minutes without worker output before its command counts as hung
+        "attempts": 2,             # fresh worker processes per round before the task fails
+    },
+    "lead": {"agents": []},
+    "workers": {},
+}
+
+
+def find_root(start: Path | None = None) -> Path:
+    """The project root: $BOARD_PROJECT, else the git top level of `start` (default: cwd)."""
+    if os.environ.get("BOARD_PROJECT"):
+        return Path(os.environ["BOARD_PROJECT"]).resolve()
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(start or Path.cwd()), "rev-parse", "--show-toplevel"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True,
+        ).stdout.strip()
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        raise SystemExit("Not inside a git repository (the board snapshots the working tree with git). "
+                         "Run from the project, or set BOARD_PROJECT.")
+    return Path(out).resolve()
+
+
+def merge(base: dict, override: dict) -> dict:
+    out = copy.deepcopy(base)
+    for key, value in override.items():
+        out[key] = merge(out[key], value) if isinstance(value, dict) and isinstance(out.get(key), dict) else value
+    return out
+
+
+@dataclass
+class Project:
+    root: Path
+    config: dict
+    has_config: bool
+
+    @property
+    def delegate_dir(self) -> Path:
+        return self.root / DELEGATE_DIR
+
+    @property
+    def board(self) -> dict:
+        return self.config["board"]
+
+    @property
+    def board_dir(self) -> Path:
+        return self.root / self.board["dir"]
+
+    @property
+    def plan_dir(self) -> Path:
+        return self.root / self.board["plan_dir"]
+
+    def worker_conf(self, name: str) -> dict:
+        """A worker's config; a worker named after a built-in driver needs no config entry."""
+        conf = dict(self.config["workers"].get(name) or {})
+        conf.setdefault("driver", name)
+        return conf
+
+
+def load(start: Path | None = None) -> Project:
+    root = find_root(start)
+    path = root / DELEGATE_DIR / CONFIG_FILE
+    data = tomllib.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    return Project(root=root, config=merge(DEFAULTS, data), has_config=path.exists())

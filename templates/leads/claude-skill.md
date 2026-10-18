@@ -1,0 +1,23 @@
+---
+name: delegate
+description: >
+  Lead/worker workflow (agy-delegate): plan, get approval, write specs and put tasks on the board; a dispatcher hands each task to a fresh headless worker CLI (agy, claude, codex, gemini...); review, verify, accept or send back.
+  Use when the user types "/delegate <request>", "/delegate review", or asks to delegate / split work with workers.
+argument-hint: <request> | review
+---
+<!-- {{MARK}}: regenerate with `{{BOARD}} init --lead claude`; put project rules in .delegate/lead-policy.md -->
+
+# Delegate to headless workers
+
+Arguments: `$ARGUMENTS`
+
+- A request → start at **Step 1**.
+- `review`, or empty while `board list` shows `submitted` / `worker_failed` tasks → go to **Step 4**.
+- Empty, or "continue" → Step 0 (resume from `plan.md` and the board).
+
+Read `{{KIT}}/kit/LEAD.md` (the playbook) and `.delegate/lead-policy.md` (this project's policy), then follow them. `board` = `{{BOARD}}`.
+
+## Claude Code specifics
+- Step 1: use plan mode for the plan and wait for approval.
+- Step 2.4: start `board dispatch` with `run_in_background: true`; it exits when the board is empty and the harness notifies you. If a dispatcher is already running (`--watch`), run `board wait` in the background instead.
+- Step 3: do not poll; wait for the harness notification.
