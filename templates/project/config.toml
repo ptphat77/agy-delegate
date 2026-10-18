@@ -7,6 +7,8 @@ default_worker = "{{WORKER}}"
 task_timeout = 45            # minutes before a worker is killed
 idle_timeout = 10            # minutes without worker output before its command counts as hung
 attempts = 2                 # fresh worker processes per round before a task fails
+verify = true                # after a report, run the spec's ## Verify block and record the result
+# verify_shell = ["pwsh", "-NoProfile", "-Command"]  # default: powershell on Windows, sh -c elsewhere
 
 [lead]
 agents = [{{LEADS}}]         # informational; `board init --lead ...` writes their entry points

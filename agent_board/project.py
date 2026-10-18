@@ -21,6 +21,7 @@ DEFAULTS: dict = {
         "task_timeout": 45,        # minutes before a worker is killed
         "idle_timeout": 10,        # minutes without worker output before its command counts as hung
         "attempts": 2,             # fresh worker processes per round before the task fails
+        "verify": True,            # run the spec's Verify commands after a report and record the result
     },
     "lead": {"agents": []},
     "workers": {},

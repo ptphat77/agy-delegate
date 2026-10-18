@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import sys
 import time
 from pathlib import Path
 
 from . import drivers, install
-from .dispatch import Dispatcher, commands, dispatcher_state, fmt, kill_procs
+from .dispatch import Dispatcher, commands, dispatcher_state, fmt, kill_procs, verify_commands
 from .project import KIT_DIR, Project, load
 from .store import ACCEPTED, CHANGES_REQUESTED, CLAIMABLE, OPEN, PENDING, REVERTED, Store, now
 
@@ -43,6 +44,13 @@ def cmd_add(project: Project, store: Store, args: argparse.Namespace) -> None:
     if not driver.executable():
         print(f"warning: worker '{worker}' not found on this machine ({driver.install_hint})", file=sys.stderr)
     title = args.title or spec.splitlines()[0].lstrip("# ").strip()
+    missing = [name for name in ("Scope", "Out of scope", "Verify")
+               if not re.search(rf"^##\s+{name}\s*$", spec, re.M | re.I)]
+    if missing:
+        print(f"warning: spec has no {', '.join('## ' + m for m in missing)} section (see kit/task-template.md)",
+              file=sys.stderr)
+    elif not verify_commands(spec):
+        print("warning: ## Verify has no fenced command block, so the board cannot run it", file=sys.stderr)
     existing = [int(t["id"].lstrip("T")) for t in store.all()]
     task_id = f"T{max(existing, default=0) + 1:03d}"
     store.save({
@@ -81,6 +89,8 @@ def cmd_status(project: Project, store: Store, _: argparse.Namespace) -> None:
         print(f"dispatcher: running, {state['task']} [{state.get('worker')}] attempt {state['attempt']}, "
               f"{fmt(t - state['started'])}")
         print(f"  last step: {state['step']}")
+        for step in state.get("recent", [])[:-1]:
+            print(f"    earlier: {step}")
         print(f"  no activity for: {fmt(t - state['last_activity'])}")
 
 
@@ -124,7 +134,9 @@ def cmd_list(project: Project, store: Store, _: argparse.Namespace) -> None:
     for t in store.all():
         tokens = sum(u.get("total_tokens", 0) for u in t.get("usage", []))
         worker = store.worker_of(t)
-        print(f"{t['id']}  {t['status']:<18} {worker:<8} round {len(t['feedback']) + 1}  {tokens:>9,} tok  {t['title']}")
+        verify = {True: "verify ok", False: "verify FAIL"}.get((t.get("verify") or {}).get("passed"), "")
+        print(f"{t['id']}  {t['status']:<18} {worker:<8} round {len(t['feedback']) + 1}  {tokens:>9,} tok  "
+              f"{verify:<11}  {t['title']}")
 
 
 def cmd_show(project: Project, store: Store, args: argparse.Namespace) -> None:
@@ -132,6 +144,11 @@ def cmd_show(project: Project, store: Store, args: argparse.Namespace) -> None:
     print(f"{task['id']}  {task['status']}  [{store.worker_of(task)}]  {task['title']}")
     if task["reports"]:
         print("\n=== Latest report\n" + task["reports"][-1])
+    if task.get("verify"):
+        v = task["verify"]
+        print(f"\n=== Verify run by the board at {v['at']}: {'PASSED' if v['passed'] else 'FAILED'}")
+        for r in v["commands"]:
+            print(f"$ {r['command']}  (exit {r['exit']})\n{r['output']}")
     if task.get("result_tree"):
         first_base = task.get("first_base_tree") or task["base_tree"]
         print("\n=== Changes made by the worker (all rounds)")

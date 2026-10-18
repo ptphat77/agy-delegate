@@ -125,6 +125,29 @@ def test_dispatch_review_cycle(project):
     assert board(project, "wait", "--timeout", "5").returncode == 0
 
 
+def test_board_runs_verify_after_report(project):
+    spec = project / ".plan" / "t3.md"
+    spec.parent.mkdir(exist_ok=True)
+    spec.write_text("# Task 3: verify\n\n## Scope\n- `hello.txt`\n\n## Out of scope\n- rest\n\n"
+                    "## Verify\n```\ngit --version\ngit no-such-command\n```\n\n## Done when\n- ok\n")
+    added = board(project, "add", str(spec))
+    assert "warning" not in added.stderr
+    board(project, "dispatch")
+    v = task(project, "T001")["verify"]
+    assert [c["command"] for c in v["commands"]] == ["git --version", "git no-such-command"]
+    assert v["commands"][0]["exit"] == 0 and "git version" in v["commands"][0]["output"]
+    assert v["commands"][1]["exit"] != 0 and not v["passed"]
+    assert "verify FAIL" in board(project, "list").stdout
+    assert "=== Verify run by the board" in board(project, "show", "T001").stdout
+
+
+def test_add_warns_on_missing_sections(project):
+    spec = project / ".plan" / "t4.md"
+    spec.parent.mkdir(exist_ok=True)
+    spec.write_text("# Task 4: bare\n")
+    assert "## Scope, ## Out of scope, ## Verify" in board(project, "add", str(spec)).stderr
+
+
 def test_hung_command_is_killed_and_worker_continues(project):
     spec = project / ".plan" / "t2.md"
     spec.parent.mkdir(exist_ok=True)

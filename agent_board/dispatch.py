@@ -14,8 +14,8 @@ This covers launcher shims (`claude.cmd` -> node) and helper servers the agent k
 
 from __future__ import annotations
 
-import json
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -26,7 +26,7 @@ from . import drivers
 from .drivers import Driver, RunState
 from .project import Project
 from .store import (CHANGES_REQUESTED, CLAIMABLE, IN_PROGRESS, PENDING, SUBMITTED, WORKER_FAILED,
-                    Store, now)
+                    Store, now, read_json, retry)
 
 POLL_S = float(os.environ.get("BOARD_POLL_S", 5))  # tests shorten it
 STALE_S = 90  # a dispatcher silent for this long is considered dead
@@ -44,13 +44,16 @@ def lock_path(store: Store) -> Path:
 
 
 def heartbeat(store: Store, state: dict) -> None:
-    store.write_json(lock_path(store), {**state, "pid": os.getpid(), "last_seen": time.time()})
+    try:
+        store.write_json(lock_path(store), {**state, "pid": os.getpid(), "last_seen": time.time()})
+    except PermissionError:  # file still held by a reader after retries; the next poll writes again
+        pass
 
 
 def dispatcher_state(store: Store) -> dict | None:
     """The running dispatcher's last heartbeat, or None if no dispatcher is alive."""
     try:
-        state = json.loads(lock_path(store).read_text(encoding="utf-8"))
+        state = read_json(lock_path(store))
     except (OSError, ValueError):
         return None
     return state if time.time() - state.get("last_seen", 0) < STALE_S else None
@@ -78,6 +81,22 @@ def kill_procs(procs: list[psutil.Process]) -> None:
         except psutil.NoSuchProcess:
             pass
     psutil.wait_procs(procs, timeout=10)
+
+
+# ---------------------------------------------------------------- verify
+
+def verify_commands(spec: str) -> list[str]:
+    """The command lines in the fenced block(s) of the spec's `## Verify` section."""
+    match = re.search(r"^##\s+Verify\b[^\n]*\n(.*?)(?=^##\s|\Z)", spec, re.M | re.S)
+    blocks = re.findall(r"^```[^\n]*\n(.*?)^```", match.group(1), re.M | re.S) if match else []
+    lines = [line.strip() for block in blocks for line in block.splitlines()]
+    return [line for line in lines if line and not line.startswith(("#", "<"))]
+
+
+def verify_shell(conf: list[str] | None) -> list[str]:
+    if conf:
+        return list(conf)
+    return ["powershell", "-NoProfile", "-NonInteractive", "-Command"] if os.name == "nt" else ["sh", "-c"]
 
 
 # ---------------------------------------------------------------- one task
@@ -126,7 +145,7 @@ class Dispatcher:
         started = time.time()
         deadline = started + self.task_timeout * 60 + 120  # backstop in case the CLI ignores its own timeout
         state = {"task": task["id"], "worker": store.worker_of(task), "attempt": task["attempt"],
-                 "started": started, "last_activity": started, "step": st.step}
+                 "started": started, "last_activity": started, "step": st.step, "recent": []}
         offset, cmd_killed_at = 0, None
         own: set[int] = set()
         with open(out_path, "wb") as out, open(err_path, "wb") as err:
@@ -154,6 +173,8 @@ class Dispatcher:
             while True:
                 if not st.tool_running:
                     own |= {p.pid for p in descendants(proc.pid)}
+                if st.step != state["step"]:
+                    state["recent"] = [*state["recent"], f"{fmt(time.time() - started)} {st.step}"][-5:]
                 state.update(step=st.step, worker_pids=sorted(own))
                 heartbeat(store, state)
                 try:
@@ -202,6 +223,7 @@ class Dispatcher:
             report = response[response.index("WORKER REPORT"):].strip().removesuffix("```").strip()  # models copy the template's fence
             task["reports"].append(report)
             store.save(task)
+            self.verify(task)
             return "done"
         errors = stderr + st.error + "\n".join(st.tail[-20:])
         if any(m.lower() in errors.lower() for m in driver.markers()):
@@ -217,6 +239,40 @@ class Dispatcher:
                                f"{response[-2000:] or st.error or stderr[-2000:]}")
         store.save(task)
         return "done"
+
+    def verify(self, task: dict) -> None:
+        """Run the spec's Verify commands on the submitted tree and record the evidence in the task."""
+        lines = verify_commands(task["spec"]) if self.project.board["verify"] else []
+        if not lines:
+            task.pop("verify", None)
+            self.store.save(task)
+            return
+        shell = verify_shell(self.project.board.get("verify_shell"))
+        env = {k: v for k, v in os.environ.items() if not k.startswith("BOARD_")}
+        stem = self.store.dir / f"{task['id']}-r{len(task['feedback']) + 1}"
+        results = []
+        heartbeat(self.store, {"task": task["id"], "worker": "verify", "attempt": task["attempt"],
+                               "started": time.time(), "last_activity": time.time(), "step": "running Verify"})
+        with open(stem.with_suffix(".verify.log"), "wb") as log:
+            for line in lines:
+                log.seek(0, os.SEEK_END)  # the previous command wrote through its own handle
+                log.write(f"$ {line}\n".encode())
+                log.flush()
+                start = log.tell()
+                proc = subprocess.Popen([*shell, line], cwd=self.project.root, stdin=subprocess.DEVNULL,
+                                        stdout=log, stderr=subprocess.STDOUT, env=env)
+                try:
+                    code = proc.wait(timeout=self.idle_timeout * 60)
+                except subprocess.TimeoutExpired:
+                    kill_procs([*descendants(proc.pid), psutil.Process(proc.pid)])
+                    code = "timeout"
+                log.flush()
+                with open(log.name, "rb") as f:
+                    f.seek(start)
+                    output = f.read().decode("utf-8", errors="replace").strip().splitlines()
+                results.append({"command": line, "exit": code, "output": "\n".join(output[-15:])})
+        task["verify"] = {"passed": all(r["exit"] == 0 for r in results), "at": now(), "commands": results}
+        self.store.save(task)
 
     def loop(self, watch: bool) -> list[str]:
         """Work through open tasks; returns the workers that ran out of quota."""
@@ -240,5 +296,8 @@ class Dispatcher:
                     print(f"{now()} worker '{name}' is out of quota; its tasks wait", flush=True)
                     exhausted.add(name)
         finally:
-            lock_path(self.store).unlink(missing_ok=True)
+            try:
+                retry(lambda: lock_path(self.store).unlink(missing_ok=True))
+            except PermissionError:  # left behind; it goes stale after STALE_S
+                pass
         return sorted(exhausted)

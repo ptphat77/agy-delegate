@@ -18,7 +18,7 @@ Read-only references (look, do not modify):
 - <things that look related but must not be touched>
 
 ## Verify
-Commands that must pass (run from the repo root):
+Commands that must pass (run from the repo root; the board reruns each line of this block after the report):
 ```
 <targeted test command, quiet flags>
 ```

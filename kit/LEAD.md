@@ -81,7 +81,7 @@ the design, the assignment table (`# | task | owner | worker/model | scope | sta
 ## Step 4: Review every `submitted` / `worker_failed` task
 1. `board show <id>`: read the report and diff. For `worker_failed`, read the last run's `err.log` / `out.log` and `hung_commands` in the task JSON, then `requeue`, do it yourself, or `revert`.
 2. Check scope, spec, project rules, unneeded changes.
-3. The report must contain the real output of Verify; if it does not, `reject` with "run Verify and paste its output". Then run the Verify commands yourself. If your result differs from the report, say so in the feedback and in the final summary.
+3. After a report, the board runs the commands in the spec's `## Verify` fenced block itself (from the repo root) and `show` prints the result under `=== Verify run by the board` (`list` shows `verify ok` / `verify FAIL`). PASSED → no need to rerun them. FAILED → read the output: a failure caused by the worker means `reject` with that output; one outside its scope must be explained in its report. With no board result (no fenced Verify block), the report must contain the real Verify output (else `reject` with "run Verify and paste its output") and you run the commands yourself. If a result differs from the report, say so in the feedback and in the final summary.
 4. Good → `board accept`. Not good → write short, concrete feedback to `<plan_dir>/<feature>/task-<n>-fix-<k>.md` and `board reject`. After reviewing everything, if anything was rejected, start `dispatch` again (Step 2.4) and go back to Step 3. At most 2 fix rounds per task; after that fix it yourself, or `board revert` if the approach is wrong from the root.
 
 ## Step 5: Wrap up

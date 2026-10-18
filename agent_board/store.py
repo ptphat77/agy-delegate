@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -21,6 +22,25 @@ CORE_RULES = KIT_DIR / "kit" / "worker-rules.md"
 
 def now() -> str:
     return datetime.now().isoformat(timespec="seconds")
+
+
+def retry(action, attempts: int = 20, delay: float = 0.05):
+    """Run `action`, retrying while Windows reports the file as in use by another process.
+
+    Windows refuses to replace or delete a file that another process has open (WinError 5/32),
+    so a `status` or `wait` reading a board file can briefly block the dispatcher's write.
+    """
+    for i in range(attempts):
+        try:
+            return action()
+        except PermissionError:
+            if i == attempts - 1:
+                raise
+            time.sleep(delay * (i + 1))
+
+
+def read_json(path: Path) -> dict:
+    return json.loads(retry(lambda: path.read_text(encoding="utf-8")))
 
 
 class Store:
@@ -72,13 +92,16 @@ class Store:
         path = self.path(task_id.upper())
         if not path.exists():
             raise SystemExit(f"No task {task_id}")
-        return json.loads(path.read_text(encoding="utf-8"))
+        return read_json(path)
 
     def write_json(self, path: Path, data: dict) -> None:
         self.dir.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
+        tmp = path.with_suffix(f".{os.getpid()}.tmp")  # per process: the lead and the dispatcher both write
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(path)
+        try:
+            retry(lambda: tmp.replace(path))
+        finally:
+            tmp.unlink(missing_ok=True)
 
     def save(self, task: dict) -> None:
         task["updated"] = now()
@@ -87,7 +110,7 @@ class Store:
     def all(self) -> list[dict]:
         if not self.dir.exists():
             return []
-        tasks = [json.loads(p.read_text(encoding="utf-8")) for p in self.dir.glob("T[0-9][0-9][0-9].json")]
+        tasks = [read_json(p) for p in self.dir.glob("T[0-9][0-9][0-9].json")]
         return sorted(tasks, key=lambda t: t["id"])
 
     def worker_of(self, task: dict) -> str:

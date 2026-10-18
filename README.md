@@ -80,6 +80,9 @@ Thêm một CLI mới: viết một lớp `Driver` trong [`agent_board/drivers.p
 
 - Worker sửa trực tiếp working tree, lần lượt từng task. Board chụp snapshot cây (git tree, dùng index tạm) lúc nhận task và lúc xong, nên `show` và `revert` chỉ đụng đúng phần worker đã sửa.
 - Chống treo: tool đang chạy mà không có output trong `idle_timeout` thì board giết các process mà tool đó sinh ra, worker vẫn sống và thấy lệnh lỗi. Worker im thêm một `idle_timeout` nữa thì bị giết, rồi chạy lại với brief ghi rõ lệnh đã treo. Process riêng của worker (shim `.cmd`, node, MCP server) được nhận diện là những process đã tồn tại khi không có tool nào chạy, nên không bị giết nhầm.
+- Nghiệm thu tự động: khi worker nộp report, board tự chạy từng dòng lệnh trong khối code của `## Verify` (từ gốc repo, timeout `idle_timeout`) và lưu exit code + đuôi output vào task. `show` in kết quả, `list` hiện `verify ok` / `verify FAIL`; log đầy đủ ở `<id>-r<vòng>.verify.log`. Tắt bằng `verify = false`.
+- Không chạy song song: mọi worker sửa cùng một working tree và diff được tính từ snapshot cả cây, nên hai worker chạy cùng lúc sẽ lẫn diff của nhau.
+- Windows: đọc/ghi file board có retry khi file đang bị process khác mở (WinError 5/32); file tạm riêng theo PID nên lead và dispatcher không giẫm lên nhau.
 - Chống đệ quy: worker chạy với `BOARD_WORKER=1`, mọi lệnh ghi lên board đều từ chối khi gặp biến này.
 - Log mỗi lần chạy: `.plan/board/<id>-r<vòng>-a<lần>.{brief.md,out.log,err.log}`.
 
