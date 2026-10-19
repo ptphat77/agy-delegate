@@ -160,9 +160,13 @@ def cmd_list(project: Project, store: Store, _: argparse.Namespace) -> None:
         tokens = sum(u.get("total_tokens", 0) for u in t.get("usage", []))
         worker = store.worker_of(t)
         verify = {True: "verify ok", False: "verify FAIL"}.get((t.get("verify") or {}).get("passed"), "")
-        guard = {True: "guard ok", False: "guard FAIL"}.get((t.get("guard") or {}).get("passed"), "")
+        guard_info = t.get("guard") or {}
+        guard = {True: "guard ok", False: "guard FAIL"}.get(guard_info.get("passed"), "")
+        failing = {c["command"] for c in guard_info.get("commands", []) if c["exit"] != 0}
+        if guard == "guard FAIL" and failing and failing <= set(guard_info.get("preexisting") or []):
+            guard = "guard FAIL (pre-existing)"
         print(f"{t['id']}  {t['status']:<18} {worker:<8} round {len(t['feedback']) + 1}  {tokens:>9,} tok  "
-              f"{verify:<11}  {guard:<10}  {t['title']}")
+              f"{verify:<11}  {guard:<25}  {t['title']}")
 
 
 def signature_changes(diff: str) -> list[str]:
@@ -200,6 +204,10 @@ def cmd_show(project: Project, store: Store, args: argparse.Namespace) -> None:
             print(f"\n=== {label} run by the board at {v['at']}: {'PASSED' if v['passed'] else 'FAILED'}")
             for r in v["commands"]:
                 print(f"$ {r['command']}  (exit {r['exit']})\n{r['output']}")
+            if v.get("preexisting"):
+                print("note: these Guard commands had already failed before the worker started "
+                      "(baseline), so the failure is not necessarily the task's:\n  "
+                      + "\n  ".join(v["preexisting"]))
     if not task.get("result_tree"):
         return
     trees = (task.get("first_base_tree") or task["base_tree"], task["result_tree"])

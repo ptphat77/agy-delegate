@@ -109,6 +109,16 @@ def guard_commands(spec: str, configured: list[str] | None) -> list[str]:
     return list(dict.fromkeys([*(configured or []), *section_commands(spec, "Guard")]))
 
 
+def failed_commands(result: dict | None) -> set[str]:
+    return {r["command"] for r in (result or {}).get("commands", []) if r["exit"] != 0}
+
+
+def preexisting_failures(task: dict) -> list[str]:
+    """Guard commands that failed after the task and had already failed in the baseline run
+    (before the worker started). Empty without a baseline."""
+    return sorted(failed_commands(task.get("guard")) & failed_commands(task.get("guard_baseline")))
+
+
 def verify_shell(conf: list[str] | None) -> list[str]:
     if conf:
         return list(conf)
@@ -332,6 +342,18 @@ class Dispatcher:
                 results.append({"command": line, "exit": code, "output": "\n".join(output[-15:])})
         return {"passed": all(r["exit"] == 0 for r in results), "at": now(), "commands": results}
 
+    def baseline(self, task: dict) -> None:
+        """Run the Guard before the worker starts (first round only, `board.guard_baseline`), so
+        `verify` can tell failures that already existed from the ones the task caused."""
+        if not self.project.board.get("guard_baseline") or "guard_baseline" in task or not self.project.board["verify"]:
+            return
+        guard = guard_commands(task["spec"], self.project.board.get("guard"))
+        if not guard:
+            return
+        with self._guard_lock:
+            task["guard_baseline"] = self.run_commands(task, guard, "Baseline")
+        self.store.save(task)
+
     def verify(self, task: dict) -> None:
         """Run the spec's Verify commands, then the Guard commands, on the submitted tree and
         record the evidence in the task."""
@@ -345,6 +367,7 @@ class Dispatcher:
         if guard:
             with self._guard_lock:
                 task["guard"] = self.run_commands(task, guard, "Guard")
+            task["guard"]["preexisting"] = preexisting_failures(task)
         else:
             task.pop("guard", None)
         self.store.save(task)
@@ -357,6 +380,7 @@ class Dispatcher:
         try:
             driver, exe = self.worker(task)
             print(f"{now()} {task['id']} [{name}] attempt {task['attempt']}: {task['title']}", flush=True)
+            self.baseline(task)
             outcome = self.finish(task, driver, *self.run(task, driver, exe))
             print(f"{now()} {task['id']} -> {self.store.load(task['id'])['status']}", flush=True)
             return name, outcome

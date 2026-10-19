@@ -256,3 +256,45 @@ def test_board_runs_guard_after_verify(project):
     listed = board(project, "list").stdout
     assert "verify ok" in listed and "guard FAIL" in listed
     assert "=== Guard run by the board" in board(project, "show", "T001").stdout
+
+
+CALL = "& " if os.name == "nt" else ""  # PowerShell needs the call operator to run a quoted path
+
+
+def _enable_guard_baseline(project):
+    config = project / ".delegate" / "config.toml"
+    text = config.read_text()
+    assert "guard_baseline = false" in text
+    config.write_text(text.replace("guard_baseline = false", "guard_baseline = true", 1))
+
+
+def test_guard_baseline_marks_failures_that_already_existed(project):
+    _enable_guard_baseline(project)
+    spec = project / ".plan" / "t6.md"
+    spec.parent.mkdir(exist_ok=True)
+    spec.write_text("# Task 6: baseline\n\n## Scope\n- `hello.txt`\n\n## Out of scope\n- rest\n\n"
+                    "## Verify\n```\ngit --version\n```\n\n## Guard\n```\ngit no-such-command\n```\n")
+    board(project, "add", str(spec))
+    board(project, "dispatch")
+    t = task(project, "T001")
+    assert not t["guard_baseline"]["passed"] and not t["guard"]["passed"]
+    assert t["guard"]["preexisting"] == ["git no-such-command"]
+    assert "guard FAIL (pre-existing)" in board(project, "list").stdout
+    assert "had already failed before the worker started" in board(project, "show", "T001").stdout
+
+
+def test_guard_baseline_does_not_excuse_new_failures(project):
+    _enable_guard_baseline(project)
+    spec = project / ".plan" / "t7.md"
+    spec.parent.mkdir(exist_ok=True)
+    # Passes before the worker runs (hello.txt absent), fails after it created hello.txt.
+    spec.write_text("# Task 7: new failure\n\n## Scope\n- `hello.txt`\n\n## Out of scope\n- rest\n\n"
+                    f"## Guard\n```\n{CALL}\"{PY}\" -c "
+                    "\"import pathlib,sys; sys.exit(int(pathlib.Path('hello.txt').exists()))\"\n```\n")
+    board(project, "add", str(spec))
+    board(project, "dispatch")
+    t = task(project, "T001")
+    assert t["guard_baseline"]["passed"] and not t["guard"]["passed"]
+    assert t["guard"]["preexisting"] == []
+    listed = board(project, "list").stdout
+    assert "guard FAIL" in listed and "pre-existing" not in listed

@@ -23,6 +23,7 @@ DEFAULTS: dict = {
         "attempts": 2,             # fresh worker processes per round before the task fails
         "verify": True,            # run the spec's Verify commands after a report and record the result
         "guard": [],               # broader commands run after Verify for every task (e.g. the full test suite)
+        "guard_baseline": False,   # run the Guard once before the worker starts, so failures that already existed are told apart
         "parallel": 1,             # tasks run at once when their Scopes do not overlap (`dispatch --parallel`)
     },
     "lead": {"agents": []},

@@ -18,7 +18,7 @@ Read-only references (look, do not modify):
 - <things that look related but must not be touched>
 
 ## Verify
-Commands that must pass (run from the repo root; the board reruns each line of this block after the report):
+Commands that must pass (run from the repo root; the board reruns each line of this block after the report). Test only what this task covers and lint/type-check only the files in `## Scope`, not whole directories:
 ```
 <targeted test command, quiet flags>
 ```
