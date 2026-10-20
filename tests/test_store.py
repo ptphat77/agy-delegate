@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 
 from agent_board import store as store_mod
-from agent_board.dispatch import verify_commands
+from agent_board.dispatch import guard_commands, verify_commands
 from agent_board.project import DEFAULTS, Project
 from agent_board.store import Store, read_json
 
@@ -44,6 +44,13 @@ def test_verify_commands_reads_only_the_verify_block():
             "# comment\n<placeholder>\ncd crawler; uv run pytest -q\n\nuv run ruff check src\n```\n\n## Done when\n- x\n")
     assert verify_commands(spec) == ["cd crawler; uv run pytest -q", "uv run ruff check src"]
     assert verify_commands("# Task\n## Verify\nnone\n") == []
+
+
+def test_smoke_block_is_never_run_by_the_board():
+    spec = ("# Task\n\n## Verify\n```\nuv run pytest -q\n```\n\n## Guard\n```\nuv run pytest\n```\n\n"
+            "## Smoke (optional)\n```\nuv run python -m app --real-run\n```\n\n## Done when\n- x\n")
+    assert verify_commands(spec) == ["uv run pytest -q"]
+    assert guard_commands(spec, None) == ["uv run pytest"]
 
 
 def test_scope_paths_reads_only_the_first_bullet_list():

@@ -16,6 +16,6 @@ The text after `/delegate` is the request.
 Read `{{KIT}}/kit/LEAD.md` (the playbook) and `.delegate/lead-policy.md` (this project's policy), then follow them. `board` = `{{BOARD}}`.
 
 ## Antigravity specifics
-- Step 1: present the plan as an implementation plan and wait for the user's approval.
+- Step 1: present the plan as an implementation plan and wait for the user's approval, unless the user explicitly waived approval (see LEAD.md Step 1).
 - Step 2.4: start `board dispatch` as a background command (do not wait for it to finish).
 - Step 3: to wait, run `board wait --timeout 540` and repeat while it exits 2 (timeout). Exit 0: all tasks done → Step 4. Exit 3: no dispatcher running → start it again.

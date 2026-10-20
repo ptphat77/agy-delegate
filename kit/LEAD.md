@@ -48,7 +48,9 @@ If the user asks to continue, or gives no request: find the feature whose `plan.
 (or ask which one), read it and `board list`, then continue at the step the state calls for
 (open tasks → Step 3, `submitted` / `worker_failed` → Step 4, all done → Step 5).
 
-## Step 1: Plan, then wait for approval (mandatory)
+## Step 1: Plan, then wait for approval (default)
+Approval is the default. Skip the wait only when the user explicitly asks you to go ahead without approving a plan (e.g. "do it without asking me", "keep looping until I'm back"); a long or vague request is not such a request. When you skip it, still write `plan.md` before putting tasks on the board and log each decision there, so the user (or the next lead) can review what was done.
+
 Read the code and docs the task touches (as `lead-policy.md` says). Present a **short** plan:
 - Design: interfaces, files created/changed.
 - **Assignment table**: each task, who does it (you / which worker), file scope, order.
@@ -64,7 +66,7 @@ Default split (unless `lead-policy.md` or the user says otherwise):
 - **Workers**: well-specified tasks with a narrow file scope: implementing to an existing pattern, tests, fakes, docs, boilerplate.
 - A task that depends on a new interface: write the interface yourself first, then put the task on the board.
 
-Write no code before the user approves the plan. Once approved, save it as `<plan_dir>/<feature>/plan.md`:
+Unless the user waived approval, write no code before the user approves the plan. Once approved, save it as `<plan_dir>/<feature>/plan.md`:
 the design, the assignment table (`# | task | owner | worker/model | scope | status | board id`) and the verification commands.
 
 ## Step 2: Spec → board → dispatch
@@ -75,6 +77,8 @@ the design, the assignment table (`# | task | owner | worker/model | scope | sta
    - Verify runs only the targeted tests, with quiet flags, and lints/type-checks only the files in the task's scope (name them), never a whole directory: the board runs Verify on the live tree, so files you or a parallel task are editing would turn a correct worker result into `verify FAIL`. Add a `## Guard` block (or rely on `board.guard`) with the broader check, e.g. the whole test suite of the subproject: the board runs it after Verify, so breakage outside the worker's scope shows up before you review.
    - When the task parses or maps data whose shape the worker would otherwise have to discover (JSON/HTML payloads, API responses, DB rows), paste the exact paths/keys and one small real example (or name a fixture and list the values expected from it). Discovering an unknown structure by trial and error was the single biggest token cost seen in practice.
    - Review the interface you hand out for ownership and lifecycle (who creates and who closes a client, pool or browser; what happens on timeout or shutdown). Workers implement the spec literally and will not notice a design flaw in it.
+   - Task calls an external system (network, DB, files, subprocess)? Fill the spec's `## Failure semantics`: for each call, which failures are transient (retry / skip / wait) and which are terminal, and treat "no or empty response" as its own case. An error type you name there is exactly what the worker will raise, so a transient hiccup mapped to a terminal error stops the whole run in production.
+   - Add a `## Smoke` block when mocks cannot show the behaviour that matters (real pages, real API limits, real auth): the smallest real run that proves it works.
    - Docs tasks: hand them to a worker only when every fact is in the files the spec lists. Facts that live only in your conversation (measurements, decisions, rejected options) make workers invent plausible details (identifiers, values, URLs). Either paste those facts into the spec as a list the worker must not go beyond, or write the docs yourself; in both cases check names, values and URLs against the code before accepting.
    - Name the callers and tests **outside** the scope that depend on what the task changes (patch targets, imports, defaults), and say whether the worker may update them. A rename or a moved function breaks them silently otherwise.
    - Before handing out a change to shared resources (DB pools, caches, files, ports), check what else uses them while the project runs; the worker will not.
@@ -95,7 +99,8 @@ the design, the assignment table (`# | task | owner | worker/model | scope | sta
 1. `board show <id>`: read the report and diff. For `worker_failed`, read the last run's `err.log` / `out.log` and `hung_commands` in the task JSON, then `requeue`, do it yourself, or `revert`.
 2. Check scope, spec, project rules, unneeded changes. Compare `=== Signature lines changed` with the report's `Behaviour changes:` line: a changed signature or default that the report does not mention is a reason to reject. Changes listed outside the scope that are not yours are a scope violation.
 3. After a report, the board runs the commands in the spec's `## Verify` fenced block itself (from the repo root) and `show` prints the result under `=== Verify run by the board` (`list` shows `verify ok` / `verify FAIL`). The same goes for `## Guard` / `board.guard` (`=== Guard run by the board`, `guard ok` / `guard FAIL`). PASSED → no need to rerun them. FAILED → read the output: a failure caused by the worker means `reject` with that output; one outside its scope must be explained in its report. A FAIL can also come from you (a stub that still raises, an edit of yours in progress, a lint rule over files outside the scope): do not reject for it, check that the worker's own scope is clean, and note the cause in `plan.md` when you accept. With `board.guard_baseline = true` the board runs the Guard once before the worker starts and `list` shows `guard FAIL (pre-existing)` when every failing Guard command had already failed then; a command that failed both times can still hide a new failure inside it, so compare the output in `show`. With no board result (no fenced Verify block), the report must contain the real Verify output (else `reject` with "run Verify and paste its output") and you run the commands yourself. If a result differs from the report, say so in the feedback and in the final summary.
-4. Good → `board accept`. Not good → write short, concrete feedback to `<plan_dir>/<feature>/task-<n>-fix-<k>.md` and `board reject`. After reviewing everything, if anything was rejected, start `dispatch` again (Step 2.4) and go back to Step 3. At most 2 fix rounds per task; after that fix it yourself, or `board revert` if the approach is wrong from the root. A small fix (a few lines) is cheaper to make yourself than another worker round: do it, accept, and note it in `plan.md`.
+4. If the spec has a `## Smoke` block, run it yourself before accepting (the board never runs it): Verify and Guard use mocks and cannot catch slow pages, real quotas or expired sessions.
+5. Good → `board accept`. Not good → write short, concrete feedback to `<plan_dir>/<feature>/task-<n>-fix-<k>.md` and `board reject`. After reviewing everything, if anything was rejected, start `dispatch` again (Step 2.4) and go back to Step 3. At most 2 fix rounds per task; after that fix it yourself, or `board revert` if the approach is wrong from the root. A small fix (a few lines) is cheaper to make yourself than another worker round: do it, accept, and note it in `plan.md`.
 
 ## Step 5: Wrap up
 1. Run the full verification from `lead-policy.md` (the parts that apply).
