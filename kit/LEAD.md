@@ -23,6 +23,8 @@ Project-specific rules live next to this kit:
 | `board list` | Status, worker, tokens, Verify and Guard result of every task |
 | `board show <id>` | Worker report, Verify/Guard results, changed signature lines, diff of the task's scope, and a list of changes outside it |
 | `board accept <id>` / `board reject <id> <feedback.md>` | Accept, or send back with feedback (fixes run before new tasks) |
+| `board answer <id> <answer.md>` | Answer the question of a `needs_answer` task; it runs again (not a fix round) |
+| `board locked [<path> …]` | Scopes of `in_progress` / `needs_answer` tasks; with paths, exit 1 if one is inside such a scope |
 | `board revert <id> [--all]` | Undo the worker's changes in its scope (`--all`: every change made while it ran) |
 | `board requeue <id> [--worker W]` | Put a stuck / `worker_failed` task back, optionally to another worker |
 | `board archive <name>` | Move the finished board to `<plan_dir>/<name>/board` |
@@ -33,6 +35,11 @@ scopes do not overlap). The board snapshots the tree when a task is claimed and 
 parallel task, or a scope violation). The scope is the backticked paths in the first bullet list of
 `## Scope`; a spec without them runs alone and `show` diffs the whole tree. A worker
 that ends without a report is retried once in a fresh process; then the task is `worker_failed`.
+A worker that finds the spec ambiguous stops with a `WORKER QUESTION` instead of a report: the task
+becomes `needs_answer`, which no longer counts as open (`board wait` returns), and keeps its scope
+locked until you answer. The board parses each report (`Files`, `Verify`, `Behaviour changes`,
+`Notes`) and records what is missing or does not match the diff as report issues (`list` shows
+`report ok` / `report ?`, `show` prints them).
 Logs per run: `<board dir>/<id>-r<round>-a<attempt>.{brief.md,out.log,err.log}`.
 
 ## Leads can change between sessions
@@ -46,7 +53,7 @@ Only one lead works on a feature at a time. When you finish a step, update `plan
 ## Step 0: Resume
 If the user asks to continue, or gives no request: find the feature whose `plan.md` has open rows
 (or ask which one), read it and `board list`, then continue at the step the state calls for
-(open tasks → Step 3, `submitted` / `worker_failed` → Step 4, all done → Step 5).
+(open tasks → Step 3, `needs_answer` / `submitted` / `worker_failed` → Step 4, all done → Step 5).
 
 ## Step 1: Plan, then wait for approval (default)
 Approval is the default. Skip the wait only when the user explicitly asks you to go ahead without approving a plan (e.g. "do it without asking me", "keep looping until I'm back"); a long or vague request is not such a request. When you skip it, still write `plan.md` before putting tasks on the board and log each decision there, so the user (or the next lead) can review what was done.
@@ -92,11 +99,12 @@ the design, the assignment table (`# | task | owner | worker/model | scope | sta
 ## Step 3: Wait, and do your own tasks meanwhile
 - Do not poll in a tight loop and do not ask the user to report back; wait as your entry point describes. The dispatcher handles hung commands itself.
 - If the user asks for progress or suspects a hang: `board status`, then `board inspect`. A command that has been CPU-`idle` for long and is not legitimately waiting (network, build) → `board kill-cmd` instead of waiting for the idle timeout.
-- Meanwhile do your own tasks, editing only files **outside** the scope of open tasks.
+- Meanwhile do your own tasks, editing only files **outside** the scope of running tasks: the board cannot tell your edits in a worker's scope from the worker's, so they would land in its diff and its revert. Check with `board locked <path>` before editing (a Claude Code lead gets a hook that blocks such edits).
 - `dispatch` exits with "Out of quota: X": tell the user `Worker X is out of quota; its tasks are waiting.` Either requeue them to another worker (`board requeue <id> --worker Y`) or continue your part and run `dispatch` later.
 
-## Step 4: Review every `submitted` / `worker_failed` task
-1. `board show <id>`: read the report and diff. For `worker_failed`, read the last run's `err.log` / `out.log` and `hung_commands` in the task JSON, then `requeue`, do it yourself, or `revert`.
+## Step 4: Review every `needs_answer` / `submitted` / `worker_failed` task
+0. `needs_answer` first: `board show <id>` prints the worker's question. Answer it in `<plan_dir>/<feature>/task-<n>-answer-<k>.md` (a decision, not a discussion; fix the spec in the same file if it was wrong), `board answer <id> <file>`, log the decision in `plan.md`, and start `dispatch` again. If the question shows the task is wrong, `revert` it instead. Ask the user only when the answer is a product decision you cannot make.
+1. `board show <id>`: read the report and diff. Each `warning:` under the report is a report issue (missing field, no Verify output, `Files:` not matching the diff); a file changed but not reported deserves a closer look. For `worker_failed`, read the last run's `err.log` / `out.log` and `hung_commands` in the task JSON, then `requeue`, do it yourself, or `revert`.
 2. Check scope, spec, project rules, unneeded changes. Compare `=== Signature lines changed` with the report's `Behaviour changes:` line: a changed signature or default that the report does not mention is a reason to reject. Changes listed outside the scope that are not yours are a scope violation.
 3. After a report, the board runs the commands in the spec's `## Verify` fenced block itself (from the repo root) and `show` prints the result under `=== Verify run by the board` (`list` shows `verify ok` / `verify FAIL`). The same goes for `## Guard` / `board.guard` (`=== Guard run by the board`, `guard ok` / `guard FAIL`). PASSED → no need to rerun them. FAILED → read the output: a failure caused by the worker means `reject` with that output; one outside its scope must be explained in its report. A FAIL can also come from you (a stub that still raises, an edit of yours in progress, a lint rule over files outside the scope): do not reject for it, check that the worker's own scope is clean, and note the cause in `plan.md` when you accept. With `board.guard_baseline = true` the board runs the Guard once before the worker starts and `list` shows `guard FAIL (pre-existing)` when every failing Guard command had already failed then; a command that failed both times can still hide a new failure inside it, so compare the output in `show`. With no board result (no fenced Verify block), the report must contain the real Verify output (else `reject` with "run Verify and paste its output") and you run the commands yourself. If a result differs from the report, say so in the feedback and in the final summary.
 4. If the spec has a `## Smoke` block, run it yourself before accepting (the board never runs it): Verify and Guard use mocks and cannot catch slow pages, real quotas or expired sessions.

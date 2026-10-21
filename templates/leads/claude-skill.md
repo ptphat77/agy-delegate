@@ -12,7 +12,7 @@ argument-hint: <request> | review
 Arguments: `$ARGUMENTS`
 
 - A request → start at **Step 1**.
-- `review`, or empty while `board list` shows `submitted` / `worker_failed` tasks → go to **Step 4**.
+- `review`, or empty while `board list` shows `needs_answer` / `submitted` / `worker_failed` tasks → go to **Step 4**.
 - Empty, or "continue" → Step 0 (resume from `plan.md` and the board).
 
 Read `{{KIT}}/kit/LEAD.md` (the playbook) and `.delegate/lead-policy.md` (this project's policy), then follow them. `board` = `{{BOARD}}`.
@@ -21,3 +21,4 @@ Read `{{KIT}}/kit/LEAD.md` (the playbook) and `.delegate/lead-policy.md` (this p
 - Step 1: use plan mode for the plan and wait for approval, unless the user explicitly waived approval (see LEAD.md Step 1).
 - Step 2.4: start `board dispatch` with `run_in_background: true`; it exits when the board is empty and the harness notifies you. If a dispatcher is already running (`--watch`), run `board wait` in the background instead.
 - Step 3: do not poll; wait for the harness notification.
+- Step 3: a PreToolUse hook (`board check-edit`, set by `init` in `.claude/settings.json`) blocks your edits to files in the scope of a running task. Edit elsewhere, or wait for the task; do not work around it with shell commands.

@@ -15,8 +15,11 @@ from .project import KIT_DIR, Project
 
 PENDING, IN_PROGRESS, SUBMITTED = "pending", "in_progress", "submitted"
 CHANGES_REQUESTED, ACCEPTED, WORKER_FAILED, REVERTED = "changes_requested", "accepted", "worker_failed", "reverted"
+NEEDS_ANSWER = "needs_answer"  # the worker stopped with a question for the lead
 CLAIMABLE = (CHANGES_REQUESTED, PENDING)  # fixes are picked up before new work
 OPEN = (PENDING, IN_PROGRESS, CHANGES_REQUESTED)
+LOCKING = (IN_PROGRESS, NEEDS_ANSWER)  # tasks whose scope the lead must not edit
+REPORT_FIELDS = ("Files", "Verify", "Behaviour changes", "Notes")
 
 CORE_RULES = KIT_DIR / "kit" / "worker-rules.md"
 
@@ -82,6 +85,44 @@ def scope_paths(spec: str) -> list[str]:
     return paths
 
 
+def parse_report(report: str) -> dict[str, str]:
+    """The fields of a `WORKER REPORT` (see kit/worker-rules.md): `Verify` holds the command
+    line followed by its pasted output."""
+    fields: dict[str, list[str]] = {}
+    current = None
+    pattern = re.compile(rf"^({'|'.join(map(re.escape, REPORT_FIELDS))}):\s*(.*)$")
+    for line in report.splitlines()[1:]:
+        match = pattern.match(line.strip())
+        if match:
+            current = match.group(1)
+            fields[current] = [match.group(2).strip()]
+        elif current:
+            fields[current].append(line.rstrip())
+    return {name: "\n".join(lines).strip() for name, lines in fields.items()}
+
+
+def report_paths(files: str) -> list[str]:
+    """The paths named on a report's `Files:` line ([] for "none")."""
+    items = [item.strip().strip("`").removeprefix("./").rstrip("/") for item in re.split(r"[,\n]", files)]
+    return [item for item in items if item and item.lower() not in ("none", "-", "n/a")]
+
+
+def report_issues(fields: dict[str, str], changed_in_scope: list[str], changed: list[str]) -> list[str]:
+    """What is missing or does not match the diff in a parsed report. `changed_in_scope` are the
+    files the task changed in its scope, `changed` every file changed while it ran."""
+    issues = [f"report has no '{name}:' line" for name in REPORT_FIELDS if name not in fields]
+    if "Verify" in fields and len(fields["Verify"].splitlines()) < 2:
+        issues.append("report has no Verify output under the command")
+    if "Files" in fields:
+        reported = report_paths(fields["Files"])
+        covers = lambda path: any(path == r or path.startswith(r + "/") for r in reported)
+        if missing := [path for path in changed_in_scope if not covers(path)]:
+            issues.append(f"changed but not in 'Files:': {', '.join(missing)}")
+        if extra := [r for r in reported if not any(c == r or c.startswith(r + "/") for c in changed)]:
+            issues.append(f"in 'Files:' but unchanged: {', '.join(extra)}")
+    return issues
+
+
 def _literal_prefix(path: str) -> str:
     """The part of a path before any glob character."""
     return re.split(r"[*?\[]", path, maxsplit=1)[0].rstrip("/")
@@ -96,6 +137,10 @@ def scopes_overlap(a: list[str], b: list[str]) -> bool:
             if not x or not y or x == y or y.startswith(x + "/") or x.startswith(y + "/"):
                 return True
     return False
+
+
+def scope_pathspec(paths: list[str]) -> list[str]:
+    return [f":(glob){p}" if any(c in p for c in "*?[") else p for p in paths]
 
 
 class Store:
@@ -131,6 +176,9 @@ class Store:
             return self.git("write-tree", env=env).strip()
         finally:
             Path(index).unlink(missing_ok=True)
+
+    def changed_files(self, a: str, b: str, pathspec: list[str] | None = None) -> list[str]:
+        return self.git("diff", "--name-only", a, b, *(["--", *pathspec] if pathspec else [])).splitlines()
 
     def board_ignored(self) -> bool:
         probe = self.dir / "T000.json"
@@ -168,6 +216,11 @@ class Store:
         tasks = [read_json(p) for p in self.dir.glob("T[0-9][0-9][0-9].json")]
         return sorted(tasks, key=lambda t: t["id"])
 
+    def run_stem(self, task: dict) -> Path:
+        """Log file stem of the task's current worker run."""
+        asked = f"-q{len(task['answers'])}" if task.get("answers") else ""
+        return self.dir / f"{task['id']}-r{len(task['feedback']) + 1}{asked}-a{task['attempt']}"
+
     def worker_of(self, task: dict) -> str:
         return task.get("worker") or self.project.board["default_worker"]
 
@@ -183,6 +236,9 @@ class Store:
     def brief(self, task: dict) -> str:
         """Everything the worker needs: rules, spec, and any review feedback."""
         parts = [self.rules(), "---", f"# Task id: {task['id']}", task["spec"]]
+        for question, answer in zip(task.get("questions", []), task.get("answers", [])):
+            parts += ["---", "# Your earlier question, and the lead's answer (follow it)", question,
+                      "## Answer", answer]
         for i, feedback in enumerate(task["feedback"], 1):
             parts += ["---", f"# Review feedback, round {i} (fix this first)", feedback]
         if task.get("attempt", 1) > 1:

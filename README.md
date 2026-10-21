@@ -43,6 +43,7 @@ uv run -q --script E:/Workspace/agy-delegate/board.py init E:/path/to/project --
 | `.delegate/kit/` | sinh ra | bản copy của repo này (chế độ vendor) |
 | entry point của lead | sinh ra | xem bảng dưới. Không ghi đè file do người viết tay (trừ khi dùng `--force`) |
 | `.gitignore` | | thêm `/.plan/` nếu chưa ignore |
+| `.claude/settings.json` | project | chỉ với `--lead claude`: thêm hook `check-edit`, giữ nguyên phần còn lại |
 
 Cập nhật kit: chạy lại `init` từ repo này. File của project được giữ nguyên, còn kit và các entry point thì sinh lại.
 
@@ -74,7 +75,7 @@ Thêm một CLI mới: viết một lớp `Driver` trong [`agent_board/drivers.p
 
 ## Lệnh
 
-`board --help`. Quan trọng nhất: `doctor`, `add [--after T001]`, `dispatch [--watch] [--parallel N]`, `wait`, `status`, `inspect`, `kill-cmd [<id>]`, `list`, `show`, `accept`, `reject`, `revert [--all]`, `requeue [--worker]`, `archive`.
+`board --help`. Quan trọng nhất: `doctor`, `add [--after T001]`, `dispatch [--watch] [--parallel N]`, `wait`, `status`, `inspect`, `kill-cmd [<id>]`, `list`, `show`, `accept`, `reject`, `answer`, `locked [<path>]`, `revert [--all]`, `requeue [--worker]`, `archive`.
 
 ## Cơ chế
 
@@ -82,6 +83,9 @@ Thêm một CLI mới: viết một lớp `Driver` trong [`agent_board/drivers.p
 - Chống treo: tool đang chạy mà không có output trong `idle_timeout` thì board giết các process mà tool đó sinh ra, worker vẫn sống và thấy lệnh lỗi. Worker im thêm một `idle_timeout` nữa thì bị giết, rồi chạy lại với brief ghi rõ lệnh đã treo. Process riêng của worker (shim `.cmd`, node, MCP server) được nhận diện là những process đã tồn tại khi không có tool nào chạy, nên không bị giết nhầm.
 - Nghiệm thu tự động: khi worker nộp report, board tự chạy từng dòng lệnh trong khối code của `## Verify` (từ gốc repo, timeout `idle_timeout`) và lưu exit code + đuôi output vào task. `show` in kết quả, `list` hiện `verify ok` / `verify FAIL`; log đầy đủ ở `<id>-r<vòng>.verify.log`. Tắt bằng `verify = false`.
 - Guard: sau Verify, board chạy thêm các lệnh kiểm tra rộng hơn trong `board.guard` (config, áp cho mọi task) và khối `## Guard` của spec (ví dụ cả test suite của subproject), để bắt lỗi ngoài scope của worker trước khi lead review. `list` hiện `guard ok` / `guard FAIL`, log ở `<id>-r<vòng>.guard.log`. Guard của các task chạy song song không chạy chồng lên nhau. Đặt `board.guard_baseline = true` để board chạy Guard một lần trước khi worker bắt đầu (log `<id>-r<vòng>.baseline.log`): nếu mọi lệnh Guard đang đỏ đã đỏ từ trước thì `list` hiện `guard FAIL (pre-existing)` và `show` ghi chú các lệnh đó. Baseline chạy trên cây làm việc lúc task bắt đầu nên có thể lẫn thay đổi dở dang của lead hoặc task song song; nó chỉ cho biết lệnh nào đã đỏ, không chứng minh test cụ thể nào đã đỏ.
+- Worker hỏi lead: khi spec mơ hồ mà đoán sai sẽ ra kết quả khác, worker dừng trước khi sửa file và kết thúc bằng `WORKER QUESTION <id>`. Task chuyển sang `needs_answer` (không còn tính là open nên `board wait` trả về), Verify không chạy. Lead trả lời bằng `board answer <id> <answer.md>`: task vào hàng chờ lại, brief lần sau có câu hỏi kèm câu trả lời, không tính là một vòng sửa.
+- Kiểm report: board tách report thành các field `Files`, `Verify`, `Behaviour changes`, `Notes` (lưu ở `report_fields`) và ghi vào `report_issues` những gì thiếu hoặc lệch: thiếu field, `Verify` không có output, file đổi trong scope mà `Files:` không khai, file khai mà không đổi. `list` hiện `report ok` / `report ?`, `show` in từng `warning:`. Report lỗi không làm task chạy lại; lead quyết định.
+- Khóa scope: scope của task `in_progress` / `needs_answer` thuộc về worker. `board locked` liệt kê các scope đó, `board locked <path>` trả exit 1 nếu path nằm trong một scope. Với lead Claude Code, `init` thêm hook PreToolUse `board check-edit` vào `.claude/settings.json` (merge, không ghi đè phần khác) để chặn lead sửa file trong scope đang khóa; hook bỏ qua khi chạy trong worker (`BOARD_WORKER=1`).
 - Soát thay đổi hành vi: report của worker có dòng bắt buộc `Behaviour changes:`. `show` liệt kê các dòng khai báo hàm/class bị đổi (ngoài file test) để so với dòng đó, và cảnh báo khi report thiếu dòng này.
 - Chạy song song: `dispatch --parallel N` (hoặc `board.parallel`) chạy tối đa N task cùng lúc trên cùng working tree, chỉ khi scope của chúng không giao nhau (một path chứa path kia là giao). Task không có scope chạy một mình. Thứ tự giữa các task scope rời nhau không được đảm bảo: task cần kết quả của task khác thì `add --after <id>`. Không dùng git worktree vì các thư mục bị ignore (`.venv`, `node_modules`) sẽ phải cài lại cho mỗi worktree.
 - Env: board bỏ `VIRTUAL_ENV` của chính nó (env của `uv run --script`) khỏi env của worker và Verify/Guard, nên `uv run` trong project không còn cảnh báo lệch `.venv`.

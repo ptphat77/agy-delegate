@@ -7,6 +7,7 @@ read `{{KIT}}/kit/LEAD.md` (the playbook) and `.delegate/lead-policy.md` (this p
 
 - Step 1: present the plan and stop until the user approves it, unless the user explicitly waived approval (see LEAD.md Step 1).
 - Step 2.4: if your shell can run commands in the background, start `board dispatch` that way; otherwise ask the user to run `board dispatch --watch` in a separate terminal.
-- Step 3: to wait, run `board wait --timeout 540` and repeat while it exits 2 (timeout). Exit 0: all tasks done → Step 4. Exit 3: no dispatcher running.
+- Step 3: to wait, run `board wait --timeout 540` and repeat while it exits 2 (timeout). Exit 0: no task open (done or waiting for an answer) → Step 4. Exit 3: no dispatcher running.
+- Step 3: before editing a file yourself while tasks run, check `board locked <path>` (exit 1: a worker owns it).
 
 If you were started **as a worker** by the board (the environment has `BOARD_WORKER=1`), ignore this section: do your task and write the report.

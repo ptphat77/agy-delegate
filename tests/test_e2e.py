@@ -298,3 +298,95 @@ def test_guard_baseline_does_not_excuse_new_failures(project):
     assert t["guard"]["preexisting"] == []
     listed = board(project, "list").stdout
     assert "guard FAIL" in listed and "pre-existing" not in listed
+
+
+# Worker that asks first; once the brief carries the lead's answer it writes it to ask.txt and
+# sends a complete report.
+FAKE_ASK = """
+import re, sys
+brief = sys.stdin.read()
+task = re.search(r"# Task id: (T\\d+)", brief).group(1)
+answer = re.search(r"## Answer\\s+(.+)", brief)
+if not answer:
+    print(f"WORKER QUESTION {task}\\nQuestions:\\n1. Which greeting?; assume hello\\nFiles: none")
+else:
+    open("ask.txt", "w").write(answer.group(1).strip() + "\\n")
+    print(f"WORKER REPORT {task}\\nFiles: ask.txt\\nVerify: none\\nok\\nBehaviour changes: none\\nNotes: none")
+"""
+
+
+def add_ask_worker(root):
+    (root / "fake_ask.py").write_text(FAKE_ASK)
+    config = root / ".delegate" / "config.toml"
+    config.write_text(config.read_text() + textwrap.dedent(f"""
+        [workers.ask]
+        driver = "generic"
+        command = ["{PY}", "fake_ask.py"]
+        """))
+    (root / ".gitignore").write_text((root / ".gitignore").read_text() + "fake_ask.py\n")
+
+
+def check_edit(root, path, env=None):
+    return subprocess.run([sys.executable, ".delegate/kit/board.py", "check-edit"], cwd=root, text=True,
+                          capture_output=True, input=json.dumps({"tool_input": {"file_path": str(path)}}),
+                          env={**os.environ, **(env or {})}, check=False)
+
+
+def test_question_answer_cycle(project):
+    add_ask_worker(project)
+    spec = project / ".plan" / "ask.md"
+    spec.parent.mkdir(exist_ok=True)
+    spec.write_text("# Task: greet\n\n## Scope\n- `ask.txt`\n\n## Out of scope\n- rest\n\n## Verify\nnone\n")
+    board(project, "add", str(spec), "--worker", "ask")
+    board(project, "dispatch")
+    t = task(project, "T001")
+    assert t["status"] == "needs_answer" and "Which greeting?" in t["questions"][0]
+    assert "verify" not in t and not (project / "ask.txt").exists()
+    assert board(project, "wait", "--timeout", "5").returncode == 0  # a question is not open work
+
+    assert "`ask.txt`" in board(project, "locked").stdout
+    assert board(project, "locked", "ask.txt", check=False).returncode == 1
+    assert board(project, "locked", "README.md", check=False).returncode == 0
+    blocked = check_edit(project, project / "ask.txt")
+    assert blocked.returncode == 2 and "T001" in blocked.stderr
+    assert check_edit(project, project / "README.md").returncode == 0
+    assert check_edit(project, project / "ask.txt", env={"BOARD_WORKER": "1"}).returncode == 0
+    assert "Not answered yet" in board(project, "show", "T001").stdout
+
+    answer = project / ".plan" / "answer.md"
+    answer.write_text("bonjour\n")
+    board(project, "answer", "T001", str(answer))
+    assert task(project, "T001")["status"] == "pending"
+    board(project, "dispatch")
+    t = task(project, "T001")
+    assert t["status"] == "submitted" and t["feedback"] == []
+    assert (project / "ask.txt").read_text() == "bonjour\n"
+    assert t["report_issues"] == [] and "report ok" in board(project, "list").stdout
+    shown = board(project, "show", "T001").stdout
+    assert "=== Question 1 from the worker" in shown and "--- Answer\nbonjour" in shown
+    assert check_edit(project, project / "ask.txt").returncode == 0  # submitted: no longer locked
+    assert board(project, "answer", "T001", str(answer), check=False).returncode
+
+
+def test_report_issues_compare_files_with_diff(project):
+    add_slow_worker(project)
+    spec = slow_spec(project, "a", ["mod.py"], [("mod.py", "x = 1")])
+    board(project, "add", str(spec), "--worker", "slow")
+    board(project, "dispatch")
+    issues = task(project, "T001")["report_issues"]  # the slow worker reports `Files: x`
+    assert "report has no 'Behaviour changes:' line" in issues
+    assert "changed but not in 'Files:': mod.py" in issues
+    assert "in 'Files:' but unchanged: x" in issues
+    assert "report ?" in board(project, "list").stdout
+
+
+def test_init_merges_claude_edit_hook(project):
+    settings = project / ".claude" / "settings.json"
+    data = json.loads(settings.read_text())
+    data["permissions"] = {"allow": ["Bash(ls)"]}
+    settings.write_text(json.dumps(data))
+    board(project, "init", "--lead", "claude")
+    data = json.loads(settings.read_text())
+    assert data["permissions"] == {"allow": ["Bash(ls)"]}
+    hooks = [h["command"] for e in data["hooks"]["PreToolUse"] for h in e["hooks"]]
+    assert hooks == ["uv run -q --script .delegate/kit/board.py check-edit"]

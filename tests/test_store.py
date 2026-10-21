@@ -93,3 +93,14 @@ def test_signature_changes_skips_tests():
             "@@ -1 +1 @@\n-def test_old():\n+def test_new():\n")
     assert signature_changes(diff) == ["src/m.py: - def run(db_url: str = DB_URL):",
                                        "src/m.py: + def run(db_url: str = \"\"):"]
+
+
+def test_parse_report_keeps_verify_output_and_paths():
+    report = ("WORKER REPORT T001\nFiles: `src/a.py`, ./src/b/\nVerify: pytest -q tests/test_a.py\n"
+              "3 passed in 0.1s\nBehaviour changes: none\nNotes: none")
+    fields = store_mod.parse_report(report)
+    assert fields["Verify"] == "pytest -q tests/test_a.py\n3 passed in 0.1s"
+    assert store_mod.report_paths(fields["Files"]) == ["src/a.py", "src/b"]
+    assert store_mod.report_issues(fields, ["src/a.py", "src/b/c.py"], ["src/a.py", "src/b/c.py"]) == []
+    assert store_mod.report_issues({**fields, "Verify": "pytest -q"}, [], ["src/a.py", "src/b/c.py"]) == [
+        "report has no Verify output under the command"]

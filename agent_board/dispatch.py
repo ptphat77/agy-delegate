@@ -30,8 +30,9 @@ import psutil
 from . import drivers
 from .drivers import Driver, RunState
 from .project import Project
-from .store import (CHANGES_REQUESTED, CLAIMABLE, IN_PROGRESS, OPEN, PENDING, SUBMITTED, WORKER_FAILED,
-                    Store, now, read_json, retry, scope_paths, scopes_overlap, section_commands)
+from .store import (CHANGES_REQUESTED, CLAIMABLE, IN_PROGRESS, NEEDS_ANSWER, OPEN, PENDING, SUBMITTED,
+                    WORKER_FAILED, Store, now, parse_report, read_json, report_issues, retry, scope_pathspec,
+                    scope_paths, scopes_overlap, section_commands)
 
 POLL_S = float(os.environ.get("BOARD_POLL_S", 5))  # tests shorten it
 STALE_S = 90  # a dispatcher silent for this long is considered dead
@@ -202,7 +203,7 @@ class Dispatcher:
     def run(self, task: dict, driver: Driver, exe: list[str]) -> tuple[RunState, str]:
         """Run one fresh worker process on the task, killing what hangs; return (state, stderr)."""
         store = self.store
-        stem = store.dir / f"{task['id']}-r{len(task['feedback']) + 1}-a{task['attempt']}"
+        stem = store.run_stem(task)
         text = store.brief(task)
         brief_file = stem.with_suffix(".brief.md")
         brief_file.write_text(text, encoding="utf-8")
@@ -284,7 +285,8 @@ class Dispatcher:
         return st, err_path.read_text(encoding="utf-8", errors="replace")
 
     def finish(self, task: dict, driver: Driver, st: RunState, stderr: str) -> str:
-        """Record one worker run. Returns 'done', 'retry' or 'quota'."""
+        """Record one worker run. Returns 'done', 'retry' or 'quota'.
+        A report goes to Verify; a question stops the task until the lead answers it."""
         store = self.store
         response = st.response.strip()
         usage = dict(st.usage)
@@ -294,8 +296,15 @@ class Dispatcher:
             task.update(status=SUBMITTED, result_tree=store.snapshot())
             report = response[response.index("WORKER REPORT"):].strip().removesuffix("```").strip()  # models copy the template's fence
             task["reports"].append(report)
+            self.check_report(task, report)
             store.save(task)
             self.verify(task)
+            return "done"
+        if "WORKER QUESTION" in response:
+            question = response[response.index("WORKER QUESTION"):].strip().removesuffix("```").strip()
+            task.update(status=NEEDS_ANSWER, result_tree=store.snapshot())
+            task.setdefault("questions", []).append(question)
+            store.save(task)
             return "done"
         errors = stderr + st.error + "\n".join(st.tail[-20:])
         if any(m.lower() in errors.lower() for m in driver.markers()):
@@ -311,6 +320,16 @@ class Dispatcher:
                                f"{response[-2000:] or st.error or stderr[-2000:]}")
         store.save(task)
         return "done"
+
+    def check_report(self, task: dict, report: str) -> None:
+        """Parse the report into `report_fields` and record in `report_issues` what is missing
+        or does not match the files changed (in its scope this run; anywhere, all rounds)."""
+        fields = parse_report(report)
+        store, result = self.store, task["result_tree"]
+        scope = scope_pathspec(scope_paths(task["spec"]))
+        in_scope = store.changed_files(task["base_tree"], result, scope or None)
+        changed = store.changed_files(task.get("first_base_tree") or task["base_tree"], result)
+        task.update(report_fields=fields, report_issues=report_issues(fields, in_scope, changed))
 
     # -- verify / guard
 

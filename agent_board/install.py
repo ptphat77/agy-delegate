@@ -3,12 +3,14 @@
 Project files (`.delegate/config.toml`, `worker-rules.md`, `lead-policy.md`) are written only
 when missing: they belong to the project. The kit copy and the lead adapters are generated and
 are refreshed on every run; an existing file that init did not generate is left alone unless
---force is given.
+--force is given. A Claude Code lead also gets a PreToolUse hook merged into
+`.claude/settings.json` that blocks the lead's edits inside the scope of a running task.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import shutil
 import subprocess
@@ -29,6 +31,7 @@ LEADS: dict[str, list[tuple[str, str, str]]] = {
     "codex": [("AGENTS.md", "leads/agents-md.md", "block")],
     "gemini": [(".gemini/commands/delegate.toml", "leads/gemini-delegate.toml", "file")],
 }
+EDIT_TOOLS = "Edit|Write|MultiEdit|NotebookEdit"
 COPY_IGNORE = shutil.ignore_patterns("__pycache__", ".git", ".venv", "tests", ".pytest_cache", "*.pyc")
 
 
@@ -69,6 +72,24 @@ def write_block(path: Path, block: str) -> str:
         text = (text.rstrip() + "\n\n" if text.strip() else "") + block + "\n"
     path.write_text(text, encoding="utf-8")
     return "block updated"
+
+
+def write_edit_hook(path: Path, board_cmd: str) -> str:
+    """Add (or refresh) the `board check-edit` PreToolUse hook in a Claude Code settings file,
+    keeping everything else in it."""
+    try:
+        settings = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
+    except ValueError:
+        return "skipped (not valid JSON; add the check-edit hook by hand)"
+    hook = {"type": "command", "command": f"{board_cmd} check-edit", "timeout": 30}
+    entries = settings.setdefault("hooks", {}).setdefault("PreToolUse", [])
+    entries[:] = [e for e in entries
+                  if not any("check-edit" in h.get("command", "") and "board.py" in h.get("command", "")
+                             for h in e.get("hooks", []))]
+    entries.append({"matcher": EDIT_TOOLS, "hooks": [hook]})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+    return "check-edit hook set"
 
 
 def ensure_ignored(root: Path, rel: str) -> str:
@@ -132,6 +153,8 @@ def run(args: argparse.Namespace) -> None:
             text = render(template, values)
             path = root / rel
             report.append((rel, write_block(path, text) if how == "block" else write_generated(path, text, args.force)))
+    if "claude" in leads:
+        report.append((".claude/settings.json", write_edit_hook(root / ".claude" / "settings.json", board_cmd)))
 
     print(f"agy-delegate installed in {root.as_posix()} ({args.mode})")
     for rel, what in report:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
@@ -13,8 +14,8 @@ from pathlib import Path
 from . import drivers, install
 from .dispatch import Dispatcher, commands, dispatcher_state, fmt, kill_procs, slots, verify_commands
 from .project import KIT_DIR, Project, load
-from .store import (ACCEPTED, CHANGES_REQUESTED, CLAIMABLE, OPEN, PENDING, REVERTED, Store, now,
-                    scope_paths)
+from .store import (ACCEPTED, CHANGES_REQUESTED, CLAIMABLE, LOCKING, NEEDS_ANSWER, OPEN, PENDING, REVERTED,
+                    Store, now, scope_pathspec, scope_paths, scopes_overlap)
 
 # A line declaring a function or class (Python, JS/TS): changing one changes a public API
 SIGNATURE = re.compile(r"^\s*((async\s+)?def |class |(export\s+)?(default\s+)?(async\s+)?function |export\s+(const|class) )")
@@ -25,11 +26,14 @@ lead:
   board dispatch [--watch] [--parallel N] [--task-timeout MIN] [--idle-timeout MIN]
   board wait [--timeout S]          block until no task is open (or no dispatcher is running)
   board list | show <id> | accept <id> | reject <id> <feedback.md> | revert <id> [--all] | requeue <id>
+  board answer <id> <answer.md>     answer a worker's question (needs_answer); the task runs again
+  board locked [<path> ...]         scopes of running tasks; exit 1 if a path is in one
   board status | inspect | kill-cmd [<id>]
   board archive <name>              move the board to <plan_dir>/<name>/board when a feature is done
 setup:
   board init [project] [--lead claude|antigravity|codex|gemini ...] [--worker W] [--mode vendor|link]
   board doctor                      config, workers found, board dir ignored?
+  board check-edit                  PreToolUse hook for a Claude Code lead: blocks edits in locked scopes
 """
 
 
@@ -165,8 +169,9 @@ def cmd_list(project: Project, store: Store, _: argparse.Namespace) -> None:
         failing = {c["command"] for c in guard_info.get("commands", []) if c["exit"] != 0}
         if guard == "guard FAIL" and failing and failing <= set(guard_info.get("preexisting") or []):
             guard = "guard FAIL (pre-existing)"
+        report = "" if "report_issues" not in t else "report ?" if t["report_issues"] else "report ok"
         print(f"{t['id']}  {t['status']:<18} {worker:<8} round {len(t['feedback']) + 1}  {tokens:>9,} tok  "
-              f"{verify:<11}  {guard:<25}  {t['title']}")
+              f"{verify:<11}  {guard:<25}  {report:<9}  {t['title']}")
 
 
 def signature_changes(diff: str) -> list[str]:
@@ -186,18 +191,18 @@ def signature_changes(diff: str) -> list[str]:
     return found
 
 
-def scope_pathspec(paths: list[str]) -> list[str]:
-    return [f":(glob){p}" if any(c in p for c in "*?[") else p for p in paths]
-
-
 def cmd_show(project: Project, store: Store, args: argparse.Namespace) -> None:
     task = store.load(args.id)
     print(f"{task['id']}  {task['status']}  [{store.worker_of(task)}]  {task['title']}")
+    for i, question in enumerate(task.get("questions", [])):
+        answers = task.get("answers", [])
+        print(f"\n=== Question {i + 1} from the worker\n{question}")
+        print(f"--- Answer\n{answers[i]}" if i < len(answers) else
+              f"--- Not answered yet: board answer {task['id']} <answer.md>")
     if task["reports"]:
-        report = task["reports"][-1]
-        print("\n=== Latest report\n" + report)
-        if report.startswith("WORKER REPORT") and "Behaviour changes:" not in report:
-            print("warning: the report has no 'Behaviour changes:' line; check the signature lines below")
+        print("\n=== Latest report\n" + task["reports"][-1])
+        for issue in task.get("report_issues", []):
+            print(f"warning: {issue}")
     for key, label in (("verify", "Verify"), ("guard", "Guard")):
         if task.get(key):
             v = task[key]
@@ -246,6 +251,62 @@ def cmd_reject(project: Project, store: Store, args: argparse.Namespace) -> None
     task["status"] = CHANGES_REQUESTED
     store.save(task)
     print(f"{task['id']} sent back for round {len(task['feedback']) + 1}")
+
+
+def cmd_answer(project: Project, store: Store, args: argparse.Namespace) -> None:
+    """Answer the worker's question; the task is queued again without starting a fix round."""
+    task = store.load(args.id)
+    if task["status"] != NEEDS_ANSWER:
+        raise SystemExit(f"{task['id']} is {task['status']}, not waiting for an answer")
+    task.setdefault("first_base_tree", task.get("base_tree"))
+    task.setdefault("answers", []).append(Path(args.answer).read_text(encoding="utf-8-sig"))
+    task["status"] = CHANGES_REQUESTED if task["feedback"] else PENDING
+    store.save(task)
+    print(f"{task['id']} answered; queued again as {task['status']}")
+
+
+def locked_by(project: Project, store: Store, path: str) -> list[dict]:
+    """Tasks whose scope contains the path (relative to the cwd, or absolute); none outside the project."""
+    try:
+        rel = (Path.cwd() / path).resolve().relative_to(project.root).as_posix()
+    except ValueError:
+        return []
+    return [t for t in store.all() if t["status"] in LOCKING and scopes_overlap([rel], scope_paths(t["spec"]))]
+
+
+def scope_text(task: dict) -> str:
+    return ", ".join(f"`{p}`" for p in scope_paths(task["spec"])) or "the whole tree (no scope)"
+
+
+def cmd_locked(project: Project, store: Store, args: argparse.Namespace) -> None:
+    """Without paths: the scopes the lead must not edit now. With paths: exit 1 if one is locked."""
+    if not args.paths:
+        for t in store.all():
+            if t["status"] in LOCKING:
+                print(f"{t['id']}  {t['status']:<13} {scope_text(t)}")
+        return
+    hit = False
+    for path in args.paths:
+        for t in locked_by(project, store, path):
+            hit = True
+            print(f"{path}: locked by {t['id']} ({t['status']})")
+    sys.exit(1 if hit else 0)
+
+
+def cmd_check_edit(project: Project, store: Store, _: argparse.Namespace) -> None:
+    """Claude Code PreToolUse hook: exit 2 (block) when the lead edits a file in a locked scope."""
+    try:
+        params = json.load(sys.stdin).get("tool_input") or {}
+    except ValueError:
+        return
+    path = params.get("file_path") or params.get("notebook_path")
+    tasks = locked_by(project, store, path) if path else []
+    if tasks:
+        t = tasks[0]
+        print(f"{path} is in the scope of {t['id']} ({t['status']}, scope {scope_text(t)}). "
+              "A worker owns these files until the task is reviewed: edit files outside the scope, "
+              f"or wait for the task (or answer its question: board answer {t['id']} <answer.md>).", file=sys.stderr)
+        sys.exit(2)
 
 
 def cmd_requeue(project: Project, store: Store, args: argparse.Namespace) -> None:
@@ -303,7 +364,7 @@ def cmd_wait(project: Project, store: Store, args: argparse.Namespace) -> None:
 
 
 def cmd_archive(project: Project, store: Store, args: argparse.Namespace) -> None:
-    if dispatcher_state(store) or any(t["status"] in OPEN for t in store.all()):
+    if dispatcher_state(store) or any(t["status"] in (*OPEN, NEEDS_ANSWER) for t in store.all()):
         raise SystemExit("Tasks are still open; review them first.")
     target = project.plan_dir / args.name / "board"
     if target.exists():
@@ -367,6 +428,11 @@ def main() -> None:
     p = sub.add_parser("reject")
     p.add_argument("id")
     p.add_argument("feedback")
+    p = sub.add_parser("answer")
+    p.add_argument("id")
+    p.add_argument("answer")
+    sub.add_parser("locked").add_argument("paths", nargs="*")
+    sub.add_parser("check-edit")
     p = sub.add_parser("wait")
     p.add_argument("--timeout", type=int, default=3600, help="seconds")
     sub.add_parser("archive").add_argument("name")
@@ -377,11 +443,20 @@ def main() -> None:
         lead_only("init")
         install.run(args)
         return
-    if args.cmd in ("add", "dispatch", "accept", "reject", "revert", "requeue", "kill-cmd", "archive"):
+    if args.cmd == "check-edit":
+        if os.environ.get("BOARD_WORKER"):
+            return  # a Claude Code worker runs the same project hooks: its own scope is its to edit
+        try:
+            project = load()
+        except SystemExit:
+            return  # a hook must never get in the way outside a board project
+        cmd_check_edit(project, Store(project), args)
+        return
+    if args.cmd in ("add", "dispatch", "accept", "reject", "answer", "revert", "requeue", "kill-cmd", "archive"):
         lead_only(args.cmd)
     project = load()
     store = Store(project)
     {"add": cmd_add, "dispatch": cmd_dispatch, "status": cmd_status, "inspect": cmd_inspect,
      "kill-cmd": cmd_kill_cmd, "list": cmd_list, "show": cmd_show, "accept": cmd_accept,
-     "reject": cmd_reject, "revert": cmd_revert, "requeue": cmd_requeue, "wait": cmd_wait,
+     "reject": cmd_reject, "answer": cmd_answer, "locked": cmd_locked, "revert": cmd_revert, "requeue": cmd_requeue, "wait": cmd_wait,
      "archive": cmd_archive, "doctor": cmd_doctor}[args.cmd](project, store, args)
