@@ -81,7 +81,12 @@ def write_edit_hook(path: Path, board_cmd: str) -> str:
         settings = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
     except ValueError:
         return "skipped (not valid JSON; add the check-edit hook by hand)"
-    hook = {"type": "command", "command": f"{board_cmd} check-edit", "timeout": 30}
+    # Claude Code runs hooks in the session's current directory, which may be a subfolder:
+    # a relative kit path would not resolve there, so anchor it at $CLAUDE_PROJECT_DIR.
+    hook_cmd = board_cmd.replace(f"--script {DELEGATE_DIR}/", f'--script "$CLAUDE_PROJECT_DIR/{DELEGATE_DIR}/', 1)
+    if hook_cmd != board_cmd:
+        hook_cmd = hook_cmd.replace("board.py", 'board.py"', 1)
+    hook = {"type": "command", "command": f"{hook_cmd} check-edit", "timeout": 30}
     entries = settings.setdefault("hooks", {}).setdefault("PreToolUse", [])
     entries[:] = [e for e in entries
                   if not any("check-edit" in h.get("command", "") and "board.py" in h.get("command", "")

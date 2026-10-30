@@ -155,6 +155,7 @@ class Dispatcher:
         self._slots: dict[str, dict] = {}       # task id -> its heartbeat state
         self._beat_lock = threading.Lock()
         self._guard_lock = threading.Lock()     # Guard commands are broad: never two at once
+        self.exhausted: set[str] = set()        # quota keys ("worker (model m)") out of quota this run
 
     # -- heartbeat
 
@@ -176,9 +177,16 @@ class Dispatcher:
             raise SystemExit(f"Worker '{name}' not found. Install: {driver.install_hint}")
         return driver, exe
 
+    def quota_key(self, task: dict) -> str:
+        """Quota is tracked per worker and model: one model running out must not stop the others."""
+        name = self.store.worker_of(task)
+        model = drivers.resolve_model(self.project.worker_conf(name), task.get("model"))
+        return f"{name} (model {model})" if model else f"{name} (its default model)"
+
     def claim(self, skip_workers: set[str], running: dict[str, list[str]] | None = None) -> dict | None:
         """Next task to run, or None. `running` maps the ids of tasks already running to their scopes;
-        a task is only claimed if its scope overlaps none of them and its `after` tasks are done."""
+        a task is only claimed if its scope overlaps none of them and its `after` tasks are done.
+        `skip_workers` holds quota keys (see `quota_key`) that ran out of quota."""
         running = running or {}
         tasks = self.store.all()
         by_id = {t["id"]: t for t in tasks}
@@ -194,7 +202,7 @@ class Dispatcher:
                 return task  # left over by a dispatcher that died, or a retry
         for status in CLAIMABLE:
             for task in tasks:
-                if task["status"] == status and self.store.worker_of(task) not in skip_workers and fits(task):
+                if task["status"] == status and self.quota_key(task) not in skip_workers and fits(task):
                     task.update(status=IN_PROGRESS, claimed=now(), base_tree=self.store.snapshot(), attempt=1)
                     self.store.save(task)
                     return task
@@ -307,8 +315,12 @@ class Dispatcher:
             store.save(task)
             return "done"
         errors = stderr + st.error + "\n".join(st.tail[-20:])
-        if any(m.lower() in errors.lower() for m in driver.markers()):
+        markers = [m.lower() for m in driver.markers()]
+        if any(m in errors.lower() for m in markers):
             task["status"] = CHANGES_REQUESTED if task["feedback"] else PENDING
+            hits = [line.strip() for line in errors.splitlines() if any(m in line.lower() for m in markers)]
+            task["quota_note"] = (hits[0] if hits else "")[:300]
+            self.on_quota(task)
             store.save(task)
             return "quota"
         if task["attempt"] < self.project.board["attempts"]:
@@ -320,6 +332,20 @@ class Dispatcher:
                                f"{response[-2000:] or st.error or stderr[-2000:]}")
         store.save(task)
         return "done"
+
+    def on_quota(self, task: dict) -> None:
+        """Mark the task's worker+model as exhausted and, when the worker lists `quota_fallback`
+        aliases, move the task to the first one that has not run out yet (it is claimed again)."""
+        key = self.quota_key(task)
+        self.exhausted.add(key)
+        conf = self.project.worker_conf(self.store.worker_of(task))
+        for alias in conf.get("quota_fallback") or []:
+            candidate = {**task, "model": alias}
+            if self.quota_key(candidate) not in self.exhausted:
+                task.setdefault("model_history", []).append(
+                    {"at": now(), "from": task.get("model"), "to": alias, "reason": "quota"})
+                task["model"] = alias
+                return
 
     def check_report(self, task: dict, report: str) -> None:
         """Parse the report into `report_fields` and record in `report_issues` what is missing
@@ -394,21 +420,22 @@ class Dispatcher:
     # -- loop
 
     def process(self, task: dict) -> tuple[str, str]:
-        """Run the task until it is done, retried or out of quota; returns (worker name, outcome)."""
+        """Run the task until it is done, retried or out of quota; returns (quota key, outcome)."""
         name = self.store.worker_of(task)
+        key = self.quota_key(task)
         try:
             driver, exe = self.worker(task)
             print(f"{now()} {task['id']} [{name}] attempt {task['attempt']}: {task['title']}", flush=True)
             self.baseline(task)
             outcome = self.finish(task, driver, *self.run(task, driver, exe))
             print(f"{now()} {task['id']} -> {self.store.load(task['id'])['status']}", flush=True)
-            return name, outcome
+            return key, outcome
         finally:
             self.beat(task["id"], None)
 
     def loop(self, watch: bool) -> list[str]:
-        """Work through open tasks; returns the workers that ran out of quota."""
-        exhausted: set[str] = set()
+        """Work through open tasks; returns the worker+model keys that ran out of quota."""
+        exhausted = self.exhausted
         running: dict[str, tuple[concurrent.futures.Future, list[str]]] = {}
         self.beat()
         try:
@@ -417,10 +444,14 @@ class Dispatcher:
                     for task_id, (future, _) in list(running.items()):
                         if future.done():
                             del running[task_id]
-                            name, outcome = future.result()
+                            key, outcome = future.result()
                             if outcome == "quota":
-                                print(f"{now()} worker '{name}' is out of quota; its tasks wait", flush=True)
-                                exhausted.add(name)
+                                t = self.store.load(task_id)
+                                note = f": {t['quota_note']}" if t.get("quota_note") else ""
+                                moved = (f"; {task_id} moves to model {t['model']}"
+                                         if self.quota_key(t) != key else "; its tasks wait")
+                                print(f"{now()} {key} is out of quota{note}{moved}", flush=True)
+                                exhausted.add(key)
                     while len(running) < self.parallel:
                         task = self.claim(exhausted, {tid: scope for tid, (_, scope) in running.items()})
                         if task is None:

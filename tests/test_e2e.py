@@ -389,4 +389,120 @@ def test_init_merges_claude_edit_hook(project):
     data = json.loads(settings.read_text())
     assert data["permissions"] == {"allow": ["Bash(ls)"]}
     hooks = [h["command"] for e in data["hooks"]["PreToolUse"] for h in e["hooks"]]
-    assert hooks == ["uv run -q --script .delegate/kit/board.py check-edit"]
+    # anchored at the project dir: Claude Code runs hooks in the session's cwd, maybe a subfolder
+    assert hooks == ['uv run -q --script "$CLAUDE_PROJECT_DIR/.delegate/kit/board.py" check-edit']
+
+
+# Worker that runs out of quota on the model "spent" and works on any other model.
+FAKE_QUOTA = """
+import re, sys
+brief = sys.stdin.read()
+task = re.search(r"# Task id: (T\\d+)", brief).group(1)
+model = sys.argv[sys.argv.index("--model") + 1] if "--model" in sys.argv else "none"
+if model == "spent":
+    print("RESOURCE_EXHAUSTED: Individual quota reached. Resets in 25h36m.", file=sys.stderr)
+    sys.exit(1)
+open(f"{task}.txt", "w").write(model + "\\n")
+print(f"WORKER REPORT {task}\\nFiles: {task}.txt\\nVerify: none\\nBehaviour changes: none\\nNotes: none")
+"""
+
+
+def add_quota_worker(root, fallback=None):
+    (root / "fake_quota.py").write_text(FAKE_QUOTA)
+    config = root / ".delegate" / "config.toml"
+    extra = f"quota_fallback = {fallback!r}\n".replace("'", '"') if fallback else ""
+    config.write_text(config.read_text() + textwrap.dedent(f"""
+        [workers.quota]
+        driver = "generic"
+        command = ["{PY}", "fake_quota.py"]
+        model_args = ["--model", "{{model}}"]
+        models = {{ default = "spent", ok = "fresh" }}
+        """) + extra)
+    (root / ".gitignore").write_text((root / ".gitignore").read_text() + "fake_quota.py\n")
+
+
+def quota_spec(root, name):
+    spec = root / ".plan" / f"{name}.md"
+    spec.parent.mkdir(exist_ok=True)
+    spec.write_text(f"# Task: {name}\n\n## Scope\n- `{name}.txt`\n\n## Out of scope\n- rest\n\n## Verify\nnone\n")
+    return spec
+
+
+def test_quota_is_per_model_and_requeue_can_switch_model(project):
+    add_quota_worker(project)
+    board(project, "add", str(quota_spec(project, "a")), "--worker", "quota")         # default -> spent
+    board(project, "add", str(quota_spec(project, "b")), "--worker", "quota", "--model", "ok")
+    out = board(project, "dispatch", check=False)
+    assert out.returncode  # something ran out of quota
+    assert "quota (model spent)" in out.stderr and "Resets in 25h36m" in out.stdout
+    assert task(project, "T001")["status"] == "pending"
+    assert task(project, "T002")["status"] == "submitted"  # another model of the same worker kept going
+    assert "Resets in 25h36m" in board(project, "show", "T001").stdout
+
+    assert "model ok" in board(project, "requeue", "T001", "--model", "ok").stdout
+    board(project, "dispatch")
+    assert task(project, "T001")["status"] == "submitted"
+    assert (project / "T001.txt").read_text() == "fresh\n"
+    assert "quota:ok" in board(project, "list").stdout
+
+
+def test_quota_fallback_moves_task_to_next_model(project):
+    add_quota_worker(project, fallback=["ok"])
+    board(project, "add", str(quota_spec(project, "a")), "--worker", "quota")
+    out = board(project, "dispatch")
+    assert "moves to model ok" in out.stdout
+    t = task(project, "T001")
+    assert t["status"] == "submitted" and t["model"] == "ok"
+    assert t["model_history"][0]["to"] == "ok"
+    assert (project / "T001.txt").read_text() == "fresh\n"
+
+
+def test_add_warns_on_commands_that_cannot_run(project):
+    (project / "web").mkdir()
+    (project / "web" / "package.json").write_text('{"scripts": {"test": "vitest", "typecheck": "tsc"}}')
+    spec = project / ".plan" / "cmds.md"
+    spec.parent.mkdir(exist_ok=True)
+    spec.write_text("# Task: cmds\n\n## Scope\n- `web/x.ts`\n\n## Out of scope\n- rest\n\n"
+                    "## Verify\n```\ncd web; npm run typecheck\ncd web; npm run lint\ncd nowhere; npm test\n```\n\n"
+                    "## Guard\n```\ncd web && pnpm build\n```\n")
+    err = board(project, "add", str(spec)).stderr
+    assert "web/package.json has no script `lint`" in err
+    assert "directory nowhere does not exist" in err
+    assert "no script `build`" in err
+    assert "typecheck" not in err.split("no script")[0].split("`")[1]  # existing script not flagged
+
+
+def test_answer_can_replace_scope_and_verify(project):
+    add_ask_worker(project)
+    spec = project / ".plan" / "ask.md"
+    spec.parent.mkdir(exist_ok=True)
+    spec.write_text("# Task: greet\n\n## Scope\n- `ask.txt`\n\n## Out of scope\n- rest\n\n"
+                    "## Verify\n```\ngit no-such-command\n```\n\n## Done when\n- ok\n")
+    board(project, "add", str(spec), "--worker", "ask")
+    board(project, "dispatch")
+    answer = project / ".plan" / "answer.md"
+    answer.write_text("bonjour\n\n## Scope\n- `ask.txt`\n- `tests/`\n\n## Verify\n```\ngit --version\n```\n")
+    assert "spec ## Scope and ## Verify replaced" in board(project, "answer", "T001", str(answer)).stdout
+    t = task(project, "T001")
+    assert "`tests/`" in t["spec"] and "git --version" in t["spec"] and "no-such-command" not in t["spec"]
+    assert t["spec"].rstrip().endswith("- ok")  # sections after the replaced ones are kept
+    board(project, "dispatch")
+    t = task(project, "T001")
+    assert t["verify"]["passed"] and t["verify"]["commands"][0]["command"] == "git --version"
+    assert "replaced by an answer/feedback" in board(project, "show", "T001").stdout
+
+
+def test_add_suggests_archiving_a_finished_board(project):
+    first = project / ".plan" / "feature-a" / "t.md"
+    first.parent.mkdir(parents=True)
+    first.write_text("# Task: a\nWrite hello.txt\n")
+    board(project, "add", str(first))
+    board(project, "dispatch")
+    board(project, "accept", "T001")
+    second = project / ".plan" / "feature-b" / "t.md"
+    second.parent.mkdir(parents=True)
+    second.write_text("# Task: b\nWrite hello.txt\n")
+    assert "board archive" in board(project, "add", str(second)).stderr
+    third = project / ".plan" / "feature-a" / "t2.md"
+    third.write_text("# Task: a2\nWrite hello.txt\n")
+    assert "board archive" not in board(project, "add", str(third)).stderr  # T002 is open now

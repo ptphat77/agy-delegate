@@ -55,6 +55,24 @@ def section(spec: str, name: str) -> str:
     return match.group(1) if match else ""
 
 
+def replace_sections(spec: str, update: str, names: tuple[str, ...] = ("Scope", "Verify")) -> tuple[str, list[str]]:
+    """Replace (or append) the spec's `## <name>` sections with the ones present in `update`.
+
+    Lets an answer or feedback file correct the spec it answers (a wider Scope, a Verify
+    command that does not exist); returns the new spec and the names of the sections replaced.
+    """
+    replaced: list[str] = []
+    for name in names:
+        pattern = re.compile(rf"^##\s+{re.escape(name)}\b[^\n]*\n.*?(?=^##\s|\Z)", re.M | re.S)
+        match = pattern.search(update)
+        if not match:
+            continue
+        block = match.group(0).rstrip() + "\n\n"
+        spec = pattern.sub(lambda _: block, spec, count=1) if pattern.search(spec) else spec.rstrip() + "\n\n" + block
+        replaced.append(name)
+    return spec, replaced
+
+
 def section_commands(spec: str, name: str) -> list[str]:
     """The command lines in the fenced block(s) of a spec section such as `## Verify`."""
     blocks = re.findall(r"^```[^\n]*\n(.*?)^```", section(spec, name), re.M | re.S)

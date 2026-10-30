@@ -20,7 +20,10 @@ agents = [{{LEADS}}]         # informational; `board init --lead ...` writes the
 # add one to set model aliases or override the command. Keys:
 #   driver       agy | claude | codex | gemini | generic   (default: the worker's name)
 #   command      executable (+ fixed args), string or list  (default: found on PATH)
-#   models       aliases for `board add --model <alias>`; `default` applies when none is given
+#   models       aliases for `board add --model <alias>`; `default` applies when none is given.
+#                Without `default` the CLI picks its own model, whose quota may run out separately:
+#                pin it when you can.
+#   quota_fallback  aliases tried in order when a task's model runs out of quota, e.g. ["heavy", "small"]
 #   extra_args   appended to every run
 #   model_args   how the model is passed, "{model}" is replaced
 #   env          extra environment variables
@@ -28,6 +31,7 @@ agents = [{{LEADS}}]         # informational; `board init --lead ...` writes the
 
 [workers.agy]
 models = { small = "gemini-3.8-flash-low", heavy = "gemini-3.8-flash-high" }
+# quota_fallback = ["heavy", "small"]
 
 [workers.claude]
 models = { small = "haiku", default = "sonnet", heavy = "opus" }

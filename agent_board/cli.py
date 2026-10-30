@@ -15,7 +15,7 @@ from . import drivers, install
 from .dispatch import Dispatcher, commands, dispatcher_state, fmt, kill_procs, slots, verify_commands
 from .project import KIT_DIR, Project, load
 from .store import (ACCEPTED, CHANGES_REQUESTED, CLAIMABLE, LOCKING, NEEDS_ANSWER, OPEN, PENDING, REVERTED,
-                    Store, now, scope_pathspec, scope_paths, scopes_overlap)
+                    Store, now, replace_sections, scope_pathspec, scope_paths, scopes_overlap, section_commands)
 
 # A line declaring a function or class (Python, JS/TS): changing one changes a public API
 SIGNATURE = re.compile(r"^\s*((async\s+)?def |class |(export\s+)?(default\s+)?(async\s+)?function |export\s+(const|class) )")
@@ -25,8 +25,10 @@ lead:
   board add <spec.md> [--worker W] [--model M] [--title T] [--idle-timeout MIN] [--after T001,T002]
   board dispatch [--watch] [--parallel N] [--task-timeout MIN] [--idle-timeout MIN]
   board wait [--timeout S]          block until no task is open (or no dispatcher is running)
-  board list | show <id> | accept <id> | reject <id> <feedback.md> | revert <id> [--all] | requeue <id>
+  board list | show <id> | accept <id> | reject <id> <feedback.md> | revert <id> [--all]
+  board requeue <id> [--worker W] [--model M]
   board answer <id> <answer.md>     answer a worker's question (needs_answer); the task runs again
+                                    (a `## Scope` / `## Verify` section in answer or feedback replaces the spec's)
   board locked [<path> ...]         scopes of running tasks; exit 1 if a path is in one
   board status | inspect | kill-cmd [<id>]
   board archive <name>              move the board to <plan_dir>/<name>/board when a feature is done
@@ -62,7 +64,12 @@ def cmd_add(project: Project, store: Store, args: argparse.Namespace) -> None:
     if not scope_paths(spec):
         print("warning: ## Scope names no `path` in its first bullet list, so this task never runs in parallel "
               "and `show` diffs the whole tree", file=sys.stderr)
-    known = {t["id"] for t in store.all()}
+    for problem in command_problems(project.root, [*verify_commands(spec), *section_commands(spec, "Guard")]):
+        print(f"warning: {problem}", file=sys.stderr)
+    tasks = store.all()
+    if stale := stale_board_hint(tasks, spec_file):
+        print(f"warning: {stale}", file=sys.stderr)
+    known = {t["id"] for t in tasks}
     after = [a.strip().upper() for a in (args.after or "").split(",") if a.strip()]
     if unknown := [a for a in after if a not in known]:
         raise SystemExit(f"--after: no task {', '.join(unknown)}")
@@ -74,6 +81,60 @@ def cmd_add(project: Project, store: Store, args: argparse.Namespace) -> None:
         "created": now(), "feedback": [], "reports": [],
     })
     print(task_id)
+
+
+def command_problems(root: Path, lines: list[str]) -> list[str]:
+    """Static checks of Verify/Guard lines that would fail for reasons unrelated to the worker:
+    a `cd` into a directory that does not exist, or a package-manager script (`npm run x`,
+    `npm test`, `pnpm x`, `yarn x`) missing from that directory's package.json."""
+    problems: list[str] = []
+    for line in lines:
+        cwd = root
+        for part in re.split(r"\s*(?:;|&&)\s*", line):
+            words = part.split()
+            if not words:
+                continue
+            if words[0] == "cd" and len(words) > 1:
+                target = (cwd / words[1].strip("'\"")).resolve()
+                if not target.is_dir():
+                    problems.append(f"`{line}`: directory {words[1]} does not exist")
+                    break
+                cwd = target
+                continue
+            script = None
+            if words[0] in ("npm", "pnpm", "yarn") and len(words) > 2 and words[1] in ("run", "run-script"):
+                script = words[2]
+            elif words[0] == "npm" and len(words) > 1 and words[1] in ("test", "start"):
+                script = words[1]
+            elif (words[0] in ("pnpm", "yarn") and len(words) > 1 and not words[1].startswith("-")
+                  and words[1] not in ("install", "add", "remove", "exec", "dlx", "run", "why", "list")):
+                script = words[1]
+            if not script:
+                continue
+            manifest = cwd / "package.json"
+            try:
+                scripts = json.loads(manifest.read_text(encoding="utf-8-sig")).get("scripts") or {}
+            except (OSError, ValueError):
+                continue
+            if script not in scripts:
+                rel = manifest.relative_to(root).as_posix() if manifest.is_relative_to(root) else str(manifest)
+                problems.append(f"`{line}`: {rel} has no script `{script}` "
+                                f"(scripts: {', '.join(sorted(scripts)) or 'none'})")
+    return problems
+
+
+def stale_board_hint(tasks: list[dict], spec_file: Path) -> str | None:
+    """When every task on the board is finished and came from another plan folder, the lead is
+    probably starting a new feature on the previous feature's board."""
+    if not tasks or any(t["status"] in (*OPEN, NEEDS_ANSWER) for t in tasks):
+        return None
+    folder = spec_file.resolve().parent
+    others = {Path(t["spec_file"]).resolve().parent for t in tasks if t.get("spec_file")}
+    if others and folder not in others:
+        names = ", ".join(sorted(p.name for p in others))
+        return (f"the board holds only finished tasks from another plan folder ({names}); "
+                "archive them first with `board archive <name>` so this feature starts on a clean board")
+    return None
 
 
 def cmd_dispatch(project: Project, store: Store, args: argparse.Namespace) -> None:
@@ -89,9 +150,12 @@ def cmd_dispatch(project: Project, store: Store, args: argparse.Namespace) -> No
         if task["status"] in OPEN:
             dispatcher.worker(task)
     exhausted = dispatcher.loop(args.watch)
+    waiting = {dispatcher.quota_key(t) for t in store.all() if t["status"] in CLAIMABLE}
+    exhausted = [key for key in exhausted if key in waiting]  # a fallback model may have taken over
     cmd_list(project, store, args)
     if exhausted:
-        raise SystemExit(f"Out of quota: {', '.join(exhausted)}. Their tasks wait; run dispatch again later.")
+        raise SystemExit(f"Out of quota: {'; '.join(exhausted)}. Their tasks wait: run dispatch again later, "
+                         "or `board requeue <id> --model <alias>` / `--worker <name>`.")
 
 
 def print_slot(slot: dict) -> None:
@@ -170,6 +234,8 @@ def cmd_list(project: Project, store: Store, _: argparse.Namespace) -> None:
         if guard == "guard FAIL" and failing and failing <= set(guard_info.get("preexisting") or []):
             guard = "guard FAIL (pre-existing)"
         report = "" if "report_issues" not in t else "report ?" if t["report_issues"] else "report ok"
+        if t.get("model"):
+            worker = f"{worker}:{t['model']}"
         print(f"{t['id']}  {t['status']:<18} {worker:<8} round {len(t['feedback']) + 1}  {tokens:>9,} tok  "
               f"{verify:<11}  {guard:<25}  {report:<9}  {t['title']}")
 
@@ -193,7 +259,15 @@ def signature_changes(diff: str) -> list[str]:
 
 def cmd_show(project: Project, store: Store, args: argparse.Namespace) -> None:
     task = store.load(args.id)
-    print(f"{task['id']}  {task['status']}  [{store.worker_of(task)}]  {task['title']}")
+    model = f", model {task['model']}" if task.get("model") else ""
+    print(f"{task['id']}  {task['status']}  [{store.worker_of(task)}{model}]  {task['title']}")
+    if task.get("quota_note"):
+        print(f"\n=== Last run stopped on quota\n{task['quota_note']}")
+    for change in task.get("model_history", []):
+        print(f"note: {change['at']} model {change['from'] or 'default'} -> {change['to']} ({change['reason']})")
+    for update in task.get("spec_updates", []):
+        print(f"note: {update['at']} spec {', '.join('## ' + s for s in update['sections'])} "
+              "replaced by an answer/feedback")
     for i, question in enumerate(task.get("questions", [])):
         answers = task.get("answers", [])
         print(f"\n=== Question {i + 1} from the worker\n{question}")
@@ -247,10 +321,24 @@ def cmd_accept(project: Project, store: Store, args: argparse.Namespace) -> None
 def cmd_reject(project: Project, store: Store, args: argparse.Namespace) -> None:
     task = store.load(args.id)
     task.setdefault("first_base_tree", task.get("base_tree"))
-    task["feedback"].append(Path(args.feedback).read_text(encoding="utf-8-sig"))
+    text = Path(args.feedback).read_text(encoding="utf-8-sig")
+    task["feedback"].append(text)
     task["status"] = CHANGES_REQUESTED
+    updated = update_spec(project, task, text)
     store.save(task)
-    print(f"{task['id']} sent back for round {len(task['feedback']) + 1}")
+    print(f"{task['id']} sent back for round {len(task['feedback']) + 1}{updated}")
+
+
+def update_spec(project: Project, task: dict, text: str) -> str:
+    """Apply the `## Scope` / `## Verify` sections of an answer or feedback to the task's spec."""
+    spec, replaced = replace_sections(task["spec"], text)
+    if not replaced:
+        return ""
+    task["spec"] = spec
+    task.setdefault("spec_updates", []).append({"at": now(), "sections": replaced})
+    for problem in command_problems(project.root, [*verify_commands(spec), *section_commands(spec, "Guard")]):
+        print(f"warning: {problem}", file=sys.stderr)
+    return f"; spec {' and '.join('## ' + r for r in replaced)} replaced"
 
 
 def cmd_answer(project: Project, store: Store, args: argparse.Namespace) -> None:
@@ -259,10 +347,12 @@ def cmd_answer(project: Project, store: Store, args: argparse.Namespace) -> None
     if task["status"] != NEEDS_ANSWER:
         raise SystemExit(f"{task['id']} is {task['status']}, not waiting for an answer")
     task.setdefault("first_base_tree", task.get("base_tree"))
-    task.setdefault("answers", []).append(Path(args.answer).read_text(encoding="utf-8-sig"))
+    text = Path(args.answer).read_text(encoding="utf-8-sig")
+    task.setdefault("answers", []).append(text)
     task["status"] = CHANGES_REQUESTED if task["feedback"] else PENDING
+    updated = update_spec(project, task, text)
     store.save(task)
-    print(f"{task['id']} answered; queued again as {task['status']}")
+    print(f"{task['id']} answered; queued again as {task['status']}{updated}")
 
 
 def locked_by(project: Project, store: Store, path: str) -> list[dict]:
@@ -317,8 +407,12 @@ def cmd_requeue(project: Project, store: Store, args: argparse.Namespace) -> Non
         task.pop(key, None)
     if args.worker:
         task["worker"] = args.worker
+    if args.model:
+        task["model"] = args.model
+    task.pop("quota_note", None)
     store.save(task)
-    print(f"{task['id']} requeued as {task['status']} [{store.worker_of(task)}]")
+    model = f", model {task['model']}" if task.get("model") else ""
+    print(f"{task['id']} requeued as {task['status']} [{store.worker_of(task)}{model}]")
 
 
 def cmd_revert(project: Project, store: Store, args: argparse.Namespace) -> None:
@@ -425,6 +519,7 @@ def main() -> None:
     p = sub.add_parser("requeue")
     p.add_argument("id")
     p.add_argument("--worker", help="hand the task to a different worker")
+    p.add_argument("--model", help="run it with another model alias or id (e.g. after a model ran out of quota)")
     p = sub.add_parser("reject")
     p.add_argument("id")
     p.add_argument("feedback")
