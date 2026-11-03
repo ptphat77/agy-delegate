@@ -13,11 +13,11 @@ import time
 from pathlib import Path
 
 from . import drivers, install
-from .dispatch import (Dispatcher, commands, dispatcher_state, final_guard_state, fmt, kill_procs, run_final_guard,
-                       slots, verify_commands)
+from .dispatch import (Dispatcher, commands, dispatcher_state, final_guard_state, fmt, kill_procs, reap_orphans,
+                       requeue_orphans, run_final_guard, slots, verify_commands)
 from .project import KIT_DIR, Project, load
-from .store import (ACCEPTED, CHANGES_REQUESTED, CLAIMABLE, LOCKING, NEEDS_ANSWER, OPEN, PENDING, REVERTED,
-                    Store, check_damage, destructive_commands, now, replace_sections, scope_pathspec, scope_paths, scopes_overlap,
+from .store import (ACCEPTED, CHANGES_REQUESTED, CLAIMABLE, LOCKING, NEEDS_ANSWER, OPEN, ORPHANED, PENDING,
+                    REVERTED, SUBMITTED, WORKER_FAILED, Store, check_damage, destructive_commands, now, replace_sections, scope_pathspec, scope_paths, scopes_overlap,
                     section_commands, set_flags)
 
 # A line declaring a function or class (Python, JS/TS): changing one changes a public API
@@ -26,7 +26,9 @@ SIGNATURE = re.compile(r"^\s*((async\s+)?def |class |(export\s+)?(default\s+)?(a
 USAGE = """\
 lead:
   board add <spec.md> [--worker W] [--model M] [--title T] [--idle-timeout MIN] [--after T001,T002]
-  board dispatch [--watch] [--parallel N] [--task-timeout MIN] [--idle-timeout MIN]
+            [--after-accepted T001]
+  board dispatch [--watch] [--detach] [--parallel N] [--task-timeout MIN] [--idle-timeout MIN]
+  board handoff                     summary for the next lead: features, tasks, flags, what to run next
   board wait [--timeout S]          block until no task is open (or no dispatcher is running)
   board list | show <id> | accept <id> [--force] | reject <id> <feedback.md> | revert <id> [--all]
   board restore <id> [--overwrite]  re-apply a task's changes to its files that another task changed/deleted
@@ -76,14 +78,17 @@ def cmd_add(project: Project, store: Store, args: argparse.Namespace) -> None:
     if stale := stale_board_hint(tasks, spec_file):
         print(f"warning: {stale}", file=sys.stderr)
     known = {t["id"] for t in tasks}
-    after = [a.strip().upper() for a in (args.after or "").split(",") if a.strip()]
-    if unknown := [a for a in after if a not in known]:
-        raise SystemExit(f"--after: no task {', '.join(unknown)}")
+    ids = lambda text: [a.strip().upper() for a in (text or "").split(",") if a.strip()]
+    after, after_accepted = ids(args.after), ids(args.after_accepted)
+    for option, deps in (("--after", after), ("--after-accepted", after_accepted)):
+        if unknown := [a for a in deps if a not in known]:
+            raise SystemExit(f"{option}: no task {', '.join(unknown)}")
     existing = [int(t.lstrip("T")) for t in known]
     task_id = f"T{max(existing, default=0) + 1:03d}"
     store.save({
-        "id": task_id, "title": title, "spec_file": str(spec_file), "spec": spec, "worker": worker,
+        "id": task_id, "title": title, "spec_file": str(spec_file.resolve()), "spec": spec, "worker": worker,
         "model": args.model, "idle_timeout": args.idle_timeout, "after": after, "status": PENDING,
+        **({"after_accepted": after_accepted} if after_accepted else {}),
         "created": now(), "feedback": [], "reports": [],
     })
     print(task_id)
@@ -132,7 +137,7 @@ def command_problems(root: Path, lines: list[str]) -> list[str]:
 def stale_board_hint(tasks: list[dict], spec_file: Path) -> str | None:
     """When every task on the board is finished and came from another plan folder, the lead is
     probably starting a new feature on the previous feature's board."""
-    if not tasks or any(t["status"] in (*OPEN, NEEDS_ANSWER) for t in tasks):
+    if not tasks or any(t["status"] in (*OPEN, NEEDS_ANSWER, ORPHANED) for t in tasks):
         return None
     folder = spec_file.resolve().parent
     others = {Path(t["spec_file"]).resolve().parent for t in tasks if t.get("spec_file")}
@@ -149,6 +154,12 @@ def cmd_dispatch(project: Project, store: Store, args: argparse.Namespace) -> No
                          "Add it to .gitignore (board init does this).")
     if dispatcher_state(store):
         raise SystemExit("Another dispatcher is already running (see `board status`).")
+    if args.detach:
+        detach_dispatcher(project, store, args)
+        return
+    reap_orphans(store)
+    if resumed := requeue_orphans(store):
+        print(f"{now()} resuming orphaned task(s) {', '.join(resumed)} (their dispatcher had died)", flush=True)
     dispatcher = Dispatcher(project, store, args.task_timeout or project.board["task_timeout"],
                             args.idle_timeout or project.board["idle_timeout"],
                             args.parallel or project.board.get("parallel", 1))
@@ -164,6 +175,45 @@ def cmd_dispatch(project: Project, store: Store, args: argparse.Namespace) -> No
                          "or `board requeue <id> --model <alias>` / `--worker <name>`.")
 
 
+def detach_dispatcher(project: Project, store: Store, args: argparse.Namespace) -> None:
+    """Start the dispatcher as a process of its own, detached from this shell and the lead's
+    session (closing either does not stop it); output goes to <board>/dispatch.log."""
+    argv = [sys.executable, str(KIT_DIR / "board.py"), "dispatch"]
+    if args.watch:
+        argv.append("--watch")
+    for option, value in (("--parallel", args.parallel), ("--task-timeout", args.task_timeout),
+                          ("--idle-timeout", args.idle_timeout)):
+        if value:
+            argv += [option, str(value)]
+    store.dir.mkdir(parents=True, exist_ok=True)
+    log_path = store.dir / "dispatch.log"
+    log = open(log_path, "ab")
+    log.write(f"\n[board {now()}] detached: {' '.join(argv[2:])}\n".encode())
+    log.flush()
+    kwargs: dict = {"cwd": project.root, "stdin": subprocess.DEVNULL, "stdout": log, "stderr": subprocess.STDOUT,
+                    "env": {**os.environ, "BOARD_PROJECT": str(project.root)}}
+    if os.name == "nt":
+        # a hidden console of its own (children inherit it, no windows pop up), its own process group,
+        # and out of the caller's job object when allowed, so the lead's shell cannot take it down
+        flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+        try:
+            proc = subprocess.Popen(argv, creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB, **kwargs)
+        except OSError:
+            proc = subprocess.Popen(argv, creationflags=flags, **kwargs)
+    else:
+        proc = subprocess.Popen(argv, start_new_session=True, **kwargs)
+    log.close()
+    deadline = time.time() + 20
+    while time.time() < deadline and proc.poll() is None and dispatcher_state(store) is None:
+        time.sleep(0.2)
+    if dispatcher_state(store) is None and proc.poll() is not None:
+        tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-15:]
+        raise SystemExit("The detached dispatcher exited at once:\n" + "\n".join(tail))
+    rel = log_path.relative_to(project.root).as_posix()
+    print(f"Dispatcher started in the background (pid {proc.pid}); log: {rel}. "
+          "Follow it with `board status` / `board wait`.")
+
+
 def print_slot(slot: dict) -> None:
     t = time.time()
     print(f"  {slot['task']} [{slot.get('worker')}] attempt {slot['attempt']}, {fmt(t - slot['started'])}")
@@ -174,6 +224,8 @@ def print_slot(slot: dict) -> None:
 
 
 def cmd_status(project: Project, store: Store, _: argparse.Namespace) -> None:
+    if orphans := reap_orphans(store):
+        print(f"orphaned (their dispatcher died; `board dispatch` resumes them): {', '.join(orphans)}")
     state = dispatcher_state(store)
     running = slots(state)
     if state is None:
@@ -230,7 +282,9 @@ def cmd_kill_cmd(project: Project, store: Store, args: argparse.Namespace) -> No
 
 
 def cmd_list(project: Project, store: Store, _: argparse.Namespace) -> None:
-    for t in store.all():
+    reap_orphans(store)
+    tasks = store.all()
+    for t in tasks:
         tokens = sum(u.get("total_tokens", 0) for u in t.get("usage", []))
         worker = store.worker_of(t)
         verify = {True: "verify ok", False: "verify FAIL"}.get((t.get("verify") or {}).get("passed"), "")
@@ -242,7 +296,7 @@ def cmd_list(project: Project, store: Store, _: argparse.Namespace) -> None:
         report = "" if "report_issues" not in t else "report ?" if t["report_issues"] else "report ok"
         if t.get("model"):
             worker = f"{worker}:{t['model']}"
-        flags = flag_summary(task_flags(t))
+        flags = flag_summary(task_flags(t, tasks))
         print(f"{t['id']}  {t['status']:<18} {worker:<8} round {len(t['feedback']) + 1}  {tokens:>9,} tok  "
               f"{verify:<11}  {guard:<25}  {report:<9}  {flags + '  ' if flags else ''}{t['title']}")
     if line := final_guard_line(store):
@@ -277,9 +331,35 @@ def cmd_final_guard(project: Project, store: Store, _: argparse.Namespace) -> No
         sys.exit(1)
 
 
-def task_flags(task: dict) -> list[dict]:
-    """The task's flags (`damaged`, destructive commands, deleted files...), most severe first."""
-    return sorted(task.get("flags", []), key=lambda f: f.get("severity") != "danger")
+def task_flags(task: dict, tasks: list[dict] | None = None) -> list[dict]:
+    """The task's flags, most severe first: the stored ones (`damaged`, `destructive`, `deleted`,
+    `tests`...) and the ones that follow from other tasks (`tasks`): a destructive command another
+    worker ran on this task's scope, an upstream task rejected or reverted after this one ran, an
+    `--after-accepted` dependency that can no longer be accepted."""
+    flags = list(task.get("flags", []))
+    by_id = {t["id"]: t for t in tasks or []}
+    for other in tasks or []:
+        for hit in other.get("destructive", []):
+            if task["id"] in hit.get("affects", []):
+                flags.append({"kind": "hit", "severity": "danger", "files": hit["paths"],
+                              "message": f"{other['id']} ran `{hit['command'][:160]}` ({hit['reason']}) "
+                                         "on this task's scope; check its files"})
+    claimed = task.get("claimed") or ""
+    for dep in dict.fromkeys([*(task.get("after") or []), *(task.get("after_accepted") or [])]):
+        upstream = by_id.get(dep)
+        if not upstream:
+            continue
+        if claimed and task["status"] not in (PENDING, CHANGES_REQUESTED):
+            for event in upstream.get("history", []):
+                if event["at"] >= claimed:
+                    flags.append({"kind": "upstream", "severity": "warn", "files": [],
+                                  "message": f"upstream {dep} was {event['action']} at {event['at']}, after this "
+                                             "task started from its work: review again"})
+        if dep in (task.get("after_accepted") or []) and task["status"] == PENDING \
+                and upstream["status"] in (REVERTED, WORKER_FAILED):
+            flags.append({"kind": "blocked", "severity": "warn", "files": [],
+                          "message": f"waits for {dep} to be accepted, but {dep} is {upstream['status']}"})
+    return sorted(flags, key=lambda f: f.get("severity") != "danger")
 
 
 def flag_summary(flags: list[dict]) -> str:
@@ -290,9 +370,76 @@ def flag_summary(flags: list[dict]) -> str:
     return f"DANGER:{kinds}" if any(f.get("severity") == "danger" for f in flags) else f"[{kinds}]"
 
 
-def print_flags(task: dict) -> None:
-    for f in task_flags(task):
+def print_flags(task: dict, tasks: list[dict] | None = None) -> None:
+    for f in task_flags(task, tasks):
         print(f"{'DANGER' if f.get('severity') == 'danger' else 'flag'} ({f['kind']}): {f['message']}")
+
+
+def plan_rows_open(plan: Path) -> int:
+    """Rows of the plan's markdown tables (header and separator excluded) that do not say done."""
+    rows = [line for line in plan.read_text(encoding="utf-8-sig").splitlines() if line.lstrip().startswith("|")]
+    body = [r for r in rows if not re.fullmatch(r"\s*\|[\s:|-]+\|?\s*", r)][1:]
+    return sum(1 for r in body if not re.search(r"\b(done|accepted)\b", r, re.I))
+
+
+def cmd_handoff(project: Project, store: Store, args: argparse.Namespace) -> None:
+    """Everything a lead starting a new session needs: features, task states and flags, the
+    dispatcher, the final guard, and the commands to run next."""
+    reap_orphans(store)
+    tasks = store.all()
+    if tasks:
+        check_damage(store)
+        tasks = store.all()
+    rel = lambda p: p.relative_to(project.root).as_posix() if p.is_relative_to(project.root) else p.as_posix()
+    print(f"=== Handoff: {project.root.as_posix()}  ({now()})")
+    folders = list(dict.fromkeys(Path(t["spec_file"]).resolve().parent for t in tasks if t.get("spec_file")))
+    for folder in folders:
+        plan = folder / "plan.md"
+        state = (f"{plan_rows_open(plan)} table row(s) not marked done" if plan.exists()
+                 else "MISSING: write the plan before going on")
+        print(f"feature: {rel(folder)}  plan.md: {state}")
+    if not folders:
+        print("feature: none on the board")
+    state = dispatcher_state(store)
+    running = slots(state)
+    print("dispatcher: " + ("not running" if state is None else
+                            f"running ({len(running)} task(s) now)" if running else "running, idle"))
+    if tasks:
+        print("\n=== Tasks")
+        cmd_list(project, store, args)
+        for t in tasks:
+            for f in task_flags(t, tasks):
+                print(f"  {t['id']} {'DANGER' if f.get('severity') == 'danger' else 'flag'} ({f['kind']}): "
+                      f"{f['message']}")
+    elif line := final_guard_line(store):
+        print(line)
+
+    by = lambda *statuses: [t["id"] for t in tasks if t["status"] in statuses]
+    damaged = [t["id"] for t in tasks if any(f["kind"] == "damaged" for f in t.get("flags", []))]
+    steps: list[str] = []
+    if by(ORPHANED):
+        steps.append(f"{', '.join(by(ORPHANED))} lost their dispatcher: `board dispatch --detach` resumes them")
+    for task_id in damaged:
+        steps.append(f"{task_id}: files changed after it finished: `board show {task_id}`, then "
+                     f"`board restore {task_id}` and review the suspect task")
+    for task_id in by(NEEDS_ANSWER):
+        steps.append(f"{task_id} asks a question: `board show {task_id}`, then `board answer {task_id} <answer.md>`")
+    if review := by(SUBMITTED, WORKER_FAILED):
+        steps.append(f"review {', '.join(review)}: `board show <id>`, then `accept` / `reject` (LEAD.md Step 4)")
+    if open_ids := by(*OPEN):
+        steps.append(f"{', '.join(open_ids)} still open: `board wait`" if state else
+                     f"{', '.join(open_ids)} open and no dispatcher: `board dispatch --detach`")
+    if tasks and not steps:
+        final = final_guard_state(store)
+        if not final or not final["passed"] or final.get("tree") != store.snapshot():
+            steps.append("all tasks done: `board final-guard` (no result yet, it failed, or the tree changed since)")
+        names = ", ".join(f.name for f in folders) or "<feature>"
+        steps.append(f"LEAD.md Step 5: mark plan.md done, report, then `board archive {names}`")
+    if not tasks:
+        steps.append("the board is empty: start a feature at LEAD.md Step 1, or resume one from its plan.md")
+    print("\n=== Next")
+    for step in steps:
+        print(f"- {step}")
 
 
 def signature_changes(diff: str) -> list[str]:
@@ -316,7 +463,7 @@ def cmd_show(project: Project, store: Store, args: argparse.Namespace) -> None:
     task = store.load(args.id)
     model = f", model {task['model']}" if task.get("model") else ""
     print(f"{task['id']}  {task['status']}  [{store.worker_of(task)}{model}]  {task['title']}")
-    print_flags(task)
+    print_flags(task, store.all())
     if any(f["kind"] == "damaged" for f in task.get("flags", [])):
         print(f"  -> `board restore {task['id']}` re-applies the task's saved changes to those files")
     if task.get("quota_note"):
@@ -378,6 +525,9 @@ def cmd_accept(project: Project, store: Store, args: argparse.Namespace) -> None
         print_flags(task)
         raise SystemExit(f"{task['id']}: its files changed after it finished (above). Restore them with "
                          f"`board restore {task['id']}`, or accept the current state with --force.")
+    for f in task_flags(task, store.all()):
+        if f["kind"] in ("upstream", "hit"):
+            print(f"warning ({f['kind']}): {f['message']}", file=sys.stderr)
     task.update(status=ACCEPTED, accepted_tree=current, accepted_at=now())
     set_flags(task, "damaged", [])  # the accepted state is the current one
     store.save(task)
@@ -424,9 +574,20 @@ def cmd_reject(project: Project, store: Store, args: argparse.Namespace) -> None
     text = Path(args.feedback).read_text(encoding="utf-8-sig")
     task["feedback"].append(text)
     task["status"] = CHANGES_REQUESTED
+    task.setdefault("history", []).append({"at": now(), "action": "rejected"})
     updated = update_spec(project, task, text)
     store.save(task)
     print(f"{task['id']} sent back for round {len(task['feedback']) + 1}{updated}")
+    warn_dependents(store, task["id"], "rejected")
+
+
+def warn_dependents(store: Store, task_id: str, action: str) -> None:
+    """Tell the lead which tasks already started from the work just rejected or reverted."""
+    started = [t["id"] for t in store.all() if task_id in [*(t.get("after") or []), *(t.get("after_accepted") or [])]
+               and t.get("claimed") and t["status"] not in (PENDING, CHANGES_REQUESTED)]
+    if started:
+        print(f"warning: {', '.join(started)} already ran on top of {task_id}; they are flagged "
+              f"'upstream {action}': review them again", file=sys.stderr)
 
 
 def update_spec(project: Project, task: dict, text: str) -> str:
@@ -557,14 +718,22 @@ def cmd_revert(project: Project, store: Store, args: argparse.Namespace) -> None
         store.git("apply", "-R", str(patch))
     patch.unlink()
     task["status"] = REVERTED
+    task.setdefault("history", []).append({"at": now(), "action": "reverted"})
     store.save(task)
     print(f"{task['id']} reverted")
+    warn_dependents(store, task["id"], "reverted")
 
 
 def cmd_wait(project: Project, store: Store, args: argparse.Namespace) -> None:
-    """Exit 0 when no task is open, 2 on timeout, 3 when tasks wait but no dispatcher is running."""
+    """Exit 0 when no task is open, 2 on timeout, 3 when tasks wait but no dispatcher is running
+    (or a task was orphaned by a dispatcher that died)."""
     start = time.monotonic()
     while True:
+        if orphans := reap_orphans(store) or [t["id"] for t in store.all() if t["status"] == ORPHANED]:
+            cmd_list(project, store, args)
+            print(f"Orphaned: {', '.join(orphans)} (their dispatcher died); start `board dispatch` to resume them.",
+                  file=sys.stderr)
+            sys.exit(3)
         open_tasks = [t for t in store.all() if t["status"] in OPEN]
         if not open_tasks:
             cmd_list(project, store, args)
@@ -582,7 +751,7 @@ def cmd_wait(project: Project, store: Store, args: argparse.Namespace) -> None:
 
 
 def cmd_archive(project: Project, store: Store, args: argparse.Namespace) -> None:
-    if dispatcher_state(store) or any(t["status"] in (*OPEN, NEEDS_ANSWER) for t in store.all()):
+    if dispatcher_state(store) or any(t["status"] in (*OPEN, NEEDS_ANSWER, ORPHANED) for t in store.all()):
         raise SystemExit("Tasks are still open; review them first.")
     target = project.plan_dir / args.name / "board"
     if target.exists():
@@ -626,13 +795,16 @@ def main() -> None:
     p.add_argument("--title")
     p.add_argument("--idle-timeout", type=float, help="minutes without worker output before its command counts as hung")
     p.add_argument("--after", help="comma-separated task ids that must be finished (not open) before this one starts")
+    p.add_argument("--after-accepted", help="comma-separated task ids that must be accepted before this one starts")
     p = sub.add_parser("dispatch")
     p.add_argument("--watch", action="store_true", help="keep waiting for new tasks instead of exiting when idle")
+    p.add_argument("--detach", action="store_true",
+                   help="run the dispatcher as a background process of its own (log: <board>/dispatch.log)")
     p.add_argument("--parallel", type=int,
                    help="tasks run at once when their scopes do not overlap (default: board.parallel)")
     p.add_argument("--task-timeout", type=int, help="minutes before a worker is killed")
     p.add_argument("--idle-timeout", type=float, help="default minutes without output before a command counts as hung")
-    for name in ("status", "inspect", "list", "doctor", "final-guard"):
+    for name in ("status", "inspect", "list", "doctor", "final-guard", "handoff"):
         sub.add_parser(name)
     sub.add_parser("kill-cmd").add_argument("id", nargs="?", help="task whose command to kill (needed when several run)")
     sub.add_parser("show").add_argument("id")
@@ -692,6 +864,6 @@ def main() -> None:
     store = Store(project)
     {"add": cmd_add, "dispatch": cmd_dispatch, "status": cmd_status, "inspect": cmd_inspect,
      "kill-cmd": cmd_kill_cmd, "list": cmd_list, "show": cmd_show, "accept": cmd_accept, "restore": cmd_restore,
-     "final-guard": cmd_final_guard,
+     "final-guard": cmd_final_guard, "handoff": cmd_handoff,
      "reject": cmd_reject, "answer": cmd_answer, "locked": cmd_locked, "revert": cmd_revert, "requeue": cmd_requeue, "wait": cmd_wait,
      "archive": cmd_archive, "doctor": cmd_doctor}[args.cmd](project, store, args)

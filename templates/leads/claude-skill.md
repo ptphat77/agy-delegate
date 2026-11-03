@@ -13,7 +13,7 @@ Arguments: `$ARGUMENTS`
 
 - A request → start at **Step 1**.
 - `review`, or empty while `board list` shows `needs_answer` / `submitted` / `worker_failed` tasks → go to **Step 4**.
-- Empty, or "continue" → Step 0 (resume from `plan.md` and the board).
+- Empty, or "continue" → Step 0 (`board handoff`, then `plan.md`).
 
 Read `{{KIT}}/kit/LEAD.md` (the playbook) and `.delegate/lead-policy.md` (this project's policy), then follow them. `board` = `{{BOARD}}`.
 

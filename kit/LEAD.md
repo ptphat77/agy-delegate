@@ -15,9 +15,10 @@ Project-specific rules live next to this kit:
 
 | Command | Effect |
 |---|---|
-| `board add <spec.md> [--worker W] [--model M] [--idle-timeout MIN] [--after T001,…]` | Put a task on the board, prints its id (T001…). `--worker`: a worker from config (default `board.default_worker`). `--model`: an alias from that worker's `models` (`small`, `heavy`…) or a model id. `--idle-timeout`: for tasks that run long silent commands. `--after`: start only once those tasks are no longer open |
-| `board dispatch [--watch] [--parallel N]` | Work through every open task, then exit (`--watch`: wait for new ones). `--parallel N` (default `board.parallel`): run up to N tasks at once whose `## Scope` paths do not overlap |
-| `board wait [--timeout S]` | Block until no task is open. Exit 2 on timeout, 3 if tasks wait but no dispatcher runs |
+| `board add <spec.md> [--worker W] [--model M] [--idle-timeout MIN] [--after T001,…]` | Put a task on the board, prints its id (T001…). `--worker`: a worker from config (default `board.default_worker`). `--model`: an alias from that worker's `models` (`small`, `heavy`…) or a model id. `--idle-timeout`: for tasks that run long silent commands. `--after`: start only once those tasks are no longer open. `--after-accepted T001,…`: start only once those tasks are accepted |
+| `board dispatch [--watch] [--detach] [--parallel N]` | Work through every open task, then exit (`--watch`: wait for new ones; `--detach`: run as a background process of its own that survives your session, log in `<board dir>/dispatch.log`). `--parallel N` (default `board.parallel`): run up to N tasks at once whose `## Scope` paths do not overlap |
+| `board wait [--timeout S]` | Block until no task is open. Exit 2 on timeout, 3 if tasks wait but no dispatcher runs (or a task was `orphaned`) |
+| `board handoff` | Summary for a lead starting a session: features and `plan.md`, every task with its flags, dispatcher, final guard, and the commands to run next |
 | `board status` / `board inspect` | What the worker is doing; `inspect` adds its running commands and whether they use CPU |
 | `board kill-cmd [<id>]` | Kill the worker's running command, keep the worker (it sees the failure and carries on). Name the task when several run |
 | `board list` | Status, worker, tokens, Verify and Guard result of every task |
@@ -49,13 +50,17 @@ Any configured lead (e.g. Claude Code one day, Gemini in Antigravity the next) c
 so nothing a later lead needs may live only in your conversation. The state is on disk:
 - `<plan_dir>/<feature>/plan.md`: the approved plan, assignment table with a status column, and a short log of decisions.
 - The board (`board list`), specs and feedback files under `<plan_dir>/<feature>/`.
+- `board handoff` prints all of it in one go (and what to run next): start every session with it.
+- The dispatcher does not depend on your session: each running task holds a lease that the dispatcher renews. If the dispatcher dies, `status` / `list` / `wait` / `handoff` mark its tasks `orphaned` (logs kept, a left-over worker process is killed) and the next `board dispatch` resumes them. Start it with `board dispatch --detach` when your session may end before the tasks do.
 
 Only one lead works on a feature at a time. When you finish a step, update `plan.md` before replying.
 
 ## Step 0: Resume
-If the user asks to continue, or gives no request: find the feature whose `plan.md` has open rows
-(or ask which one), read it and `board list`, then continue at the step the state calls for
-(open tasks → Step 3, `needs_answer` / `submitted` / `worker_failed` → Step 4, all done → Step 5).
+If the user asks to continue, or gives no request: run `board handoff`. It names the feature(s) on
+the board, how many `plan.md` rows are open, every task's state and flags, and the next commands.
+Read that `plan.md` (or, with an empty board, find the feature whose `plan.md` has open rows, or ask
+which one), then continue at the step the state calls for (`orphaned` / open tasks → Step 3,
+`needs_answer` / `submitted` / `worker_failed` / flags → Step 4, all done → Step 5).
 
 ## Step 1: Plan, then wait for approval (default)
 Approval is the default. Skip the wait only when the user explicitly asks you to go ahead without approving a plan (e.g. "do it without asking me", "keep looping until I'm back"); a long or vague request is not such a request. When you skip it, still write `plan.md` before putting tasks on the board and log each decision there, so the user (or the next lead) can review what was done.
@@ -96,8 +101,8 @@ the design, the assignment table (`# | task | owner | worker/model | scope | sta
    - Pick the model by alias: `small` for boilerplate / tests by example / docs, nothing for normal tasks, `heavy` for tasks needing more reasoning.
    - Choose the worker for each task as `lead-policy.md` says (defaults: `board.default_worker`).
    - Each worker process pays a fixed prompt overhead before doing anything. Merge small tasks in the same file area into one task.
-3. `board add` each spec in the order it should run; write each board id into `plan.md`. With `--parallel`, tasks whose scopes are disjoint may start in any order: give a task `--after <id>` only when its tests or Verify need the other task's real code. If it only needs the other task's interface and you already wrote that as a stub, tell the worker to fake the dependency in its tests and let both run at once. A dependent task that runs first fails its own Verify against an unfinished module.
-4. `board status`. If no dispatcher is running, start `board dispatch` the way your entry point describes (in the background when your harness allows it). If one is running (`--watch`), do nothing more.
+3. `board add` each spec in the order it should run; write each board id into `plan.md`. With `--parallel`, tasks whose scopes are disjoint may start in any order: give a task `--after <id>` only when its tests or Verify need the other task's real code, and `--after-accepted <id>` when it must build on the *reviewed* result (it waits for your `accept`; with `--after`, rejecting or reverting the upstream task later flags the dependent `upstream`, review it again). If it only needs the other task's interface and you already wrote that as a stub, tell the worker to fake the dependency in its tests and let both run at once. A dependent task that runs first fails its own Verify against an unfinished module.
+4. `board status`. If no dispatcher is running, start `board dispatch` the way your entry point describes (in the background when your harness allows it, otherwise `board dispatch --detach`). If one is running (`--watch`), do nothing more.
 5. Tell the user **one line**: `Handed N task(s) to <worker(s)>.`
 
 ## Step 3: Wait, and do your own tasks meanwhile

@@ -18,9 +18,10 @@ PENDING, IN_PROGRESS, SUBMITTED = "pending", "in_progress", "submitted"
 CHANGES_REQUESTED, ACCEPTED, WORKER_FAILED, REVERTED = "changes_requested", "accepted", "worker_failed", "reverted"
 NEEDS_ANSWER = "needs_answer"  # the worker stopped with a question for the lead
 DAMAGE_CHECKED = (SUBMITTED, ACCEPTED, NEEDS_ANSWER)  # finished tasks whose files later tasks must not touch
+ORPHANED = "orphaned"  # in_progress, but its dispatcher died (lease expired); the next dispatch resumes it
 CLAIMABLE = (CHANGES_REQUESTED, PENDING)  # fixes are picked up before new work
 OPEN = (PENDING, IN_PROGRESS, CHANGES_REQUESTED)
-LOCKING = (IN_PROGRESS, NEEDS_ANSWER)  # tasks whose scope the lead must not edit
+LOCKING = (IN_PROGRESS, NEEDS_ANSWER, ORPHANED)  # tasks whose scope the lead must not edit
 REPORT_FIELDS = ("Files", "Verify", "Behaviour changes", "Notes")
 
 CORE_RULES = KIT_DIR / "kit" / "worker-rules.md"
@@ -462,7 +463,7 @@ class Store:
                       "## Answer", answer]
         for i, feedback in enumerate(task["feedback"], 1):
             parts += ["---", f"# Review feedback, round {i} (fix this first)", feedback]
-        if task.get("attempt", 1) > 1:
+        if task.get("attempt", 1) > 1 or task.get("resumed"):
             parts += ["---", "# Note: a previous worker stopped mid-task. Its edits may already be in the "
                       "working tree; check them and finish the task."]
         if task.get("hung_commands"):

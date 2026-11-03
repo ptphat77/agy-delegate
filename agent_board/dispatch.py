@@ -33,13 +33,15 @@ import psutil
 from . import drivers
 from .drivers import Driver, RunState
 from .project import Project
-from .store import (ACCEPTED, CHANGES_REQUESTED, CLAIMABLE, IN_PROGRESS, LOCKING, NEEDS_ANSWER, OPEN, PENDING,
+from .store import (ACCEPTED, CHANGES_REQUESTED, CLAIMABLE, IN_PROGRESS, LOCKING, NEEDS_ANSWER, OPEN, ORPHANED, PENDING,
                     SUBMITTED, WORKER_FAILED, Store, check_damage, destructive_commands, flag, glob_match, in_scope,
                     now, parse_report, read_json, report_issues, retry, scope_pathspec, scope_paths, scopes_overlap,
                     section_commands, set_flags)
 
 POLL_S = float(os.environ.get("BOARD_POLL_S", 5))  # tests shorten it
 STALE_S = 90  # a dispatcher silent for this long is considered dead
+LEASE_S = float(os.environ.get("BOARD_LEASE_S", STALE_S))  # a task's lease lasts this long unless renewed
+RENEW_S = min(30.0, LEASE_S / 3)
 
 
 def fmt(seconds: float) -> str:
@@ -67,6 +69,61 @@ def dispatcher_state(store: Store) -> dict | None:
     except (OSError, ValueError):
         return None
     return state if time.time() - state.get("last_seen", 0) < STALE_S else None
+
+
+def kill_worker_of(lease: dict) -> bool:
+    """Kill the worker process a lease names, if it still runs (pid and start time must match,
+    so a reused pid is never killed). Returns True if it was killed."""
+    pid = lease.get("worker_pid")
+    if not pid:
+        return False
+    try:
+        proc = psutil.Process(pid)
+        if lease.get("worker_ctime") and abs(proc.create_time() - lease["worker_ctime"]) > 1:
+            return False
+        kill_procs([*descendants(pid), proc])
+        return True
+    except psutil.Error:
+        return False
+
+
+def reap_orphans(store: Store) -> list[str]:
+    """Mark `in_progress` tasks whose lease expired and that no live dispatcher runs as `orphaned`
+    (their logs and base snapshot are kept; the next `dispatch` resumes them). A worker process the
+    dead dispatcher left behind is killed: nobody would watch it or record its report. Tasks
+    claimed by an older dispatcher (no lease) are left as they are."""
+    state = dispatcher_state(store)
+    running = {s["task"] for s in slots(state)}
+    reaped = []
+    for t in store.all():
+        lease = t.get("lease")
+        if t["status"] != IN_PROGRESS or not lease or t["id"] in running or lease.get("until", 0) > time.time():
+            continue
+        if state and state.get("pid") == lease.get("dispatcher_pid"):
+            continue  # its own dispatcher is alive (between two attempts)
+        killed = kill_worker_of(lease)
+
+        def orphan(fresh: dict) -> bool:
+            if fresh["status"] != IN_PROGRESS:
+                return False
+            fresh.update(status=ORPHANED, orphaned_at=now())
+            fresh.setdefault("orphaned_runs", []).append({"at": now(), "lease": lease, "worker_killed": killed})
+            return True
+        store.update(t["id"], orphan)
+        reaped.append(t["id"])
+    return reaped
+
+
+def requeue_orphans(store: Store) -> list[str]:
+    """Put orphaned tasks back in the queue, keeping their base snapshot: the dead worker's edits
+    stay part of the task's diff and the next worker is told to finish them."""
+    ids = []
+    for t in store.all():
+        if t["status"] == ORPHANED:
+            store.update(t["id"], lambda fresh: fresh.update(
+                status=CHANGES_REQUESTED if fresh["feedback"] else PENDING, resume=True))
+            ids.append(t["id"])
+    return ids
 
 
 def slots(state: dict | None) -> list[dict]:
@@ -272,21 +329,39 @@ class Dispatcher:
         by_id = {t["id"]: t for t in tasks}
 
         def fits(task: dict) -> bool:
-            if any(by_id.get(dep, {}).get("status") in OPEN for dep in task.get("after") or []):
+            if any(by_id.get(dep, {}).get("status") in (*OPEN, ORPHANED) for dep in task.get("after") or []):
+                return False
+            if any(by_id.get(dep, {}).get("status") != ACCEPTED for dep in task.get("after_accepted") or []):
                 return False
             scope = scope_paths(task["spec"])
             return not any(scopes_overlap(scope, other) for other in running.values())
 
         for task in tasks:
             if task["status"] == IN_PROGRESS and task["id"] not in running and fits(task):
+                task["lease"] = self.new_lease()
+                self.store.save(task)
                 return task  # left over by a dispatcher that died, or a retry
         for status in CLAIMABLE:
             for task in tasks:
                 if task["status"] == status and self.quota_key(task) not in skip_workers and fits(task):
-                    task.update(status=IN_PROGRESS, claimed=now(), base_tree=self.store.snapshot(), attempt=1)
+                    resume = task.pop("resume", False) and task.get("base_tree")
+                    task.update(status=IN_PROGRESS, claimed=now(), attempt=1, resumed=bool(resume),
+                                base_tree=task["base_tree"] if resume else self.store.snapshot(),
+                                lease=self.new_lease())
                     self.store.save(task)
                     return task
         return None
+
+    def new_lease(self, proc: subprocess.Popen | None = None) -> dict:
+        """Who runs the task and until when: renewed while the worker runs, so `reap_orphans` can
+        tell a task whose dispatcher died from one that is running."""
+        lease = {"dispatcher_pid": os.getpid(), "until": time.time() + LEASE_S}
+        if proc is not None:
+            try:
+                lease.update(worker_pid=proc.pid, worker_ctime=psutil.Process(proc.pid).create_time())
+            except psutil.Error:
+                lease["worker_pid"] = proc.pid
+        return lease
 
     def run(self, task: dict, driver: Driver, exe: list[str]) -> tuple[RunState, str]:
         """Run one fresh worker process on the task, killing what hangs; return (state, stderr)."""
@@ -333,7 +408,14 @@ class Dispatcher:
                 except OSError:
                     pass  # the worker exited before reading; its stderr says why
             state["worker_pid"] = proc.pid
+            task["lease"] = self.new_lease(proc)
+            store.save(task)
+            renewed = time.time()
             while True:
+                if time.time() - renewed > RENEW_S:
+                    task["lease"] = self.new_lease(proc)
+                    store.save(task)
+                    renewed = time.time()
                 if not st.tool_running:
                     own |= {p.pid for p in descendants(proc.pid)}
                 if st.step != state["step"]:
