@@ -14,10 +14,11 @@ from pathlib import Path
 
 from . import drivers, install
 from .dispatch import (Dispatcher, commands, dispatcher_state, final_guard_state, fmt, kill_procs, reap_orphans,
-                       requeue_orphans, run_final_guard, slots, verify_commands)
+                       requeue_orphans, run_commands, run_final_guard, slots, verify_commands)
 from .project import KIT_DIR, Project, load
 from .store import (ACCEPTED, CHANGES_REQUESTED, CLAIMABLE, LOCKING, NEEDS_ANSWER, OPEN, ORPHANED, PENDING,
-                    REVERTED, SUBMITTED, WORKER_FAILED, Store, check_damage, destructive_commands, now, replace_sections, scope_pathspec, scope_paths, scopes_overlap,
+                    REVERTED, SUBMITTED, WORKER_FAILED, Store, context_files, render_context, review_checklist,
+                    smoke_after, check_damage, destructive_commands, now, replace_sections, scope_pathspec, scope_paths, scopes_overlap,
                     section_commands, set_flags)
 
 # A line declaring a function or class (Python, JS/TS): changing one changes a public API
@@ -30,13 +31,14 @@ lead:
   board dispatch [--watch] [--detach] [--parallel N] [--task-timeout MIN] [--idle-timeout MIN]
   board handoff                     summary for the next lead: features, tasks, flags, what to run next
   board wait [--timeout S]          block until no task is open (or no dispatcher is running)
-  board list | show <id> | accept <id> [--force] | reject <id> <feedback.md> | revert <id> [--all]
+  board list | show <id> | accept <id> [--force] [--checked] | reject <id> <feedback.md> | revert <id> [--all]
   board restore <id> [--overwrite]  re-apply a task's changes to its files that another task changed/deleted
   board requeue <id> [--worker W] [--model M]
   board answer <id> <answer.md>     answer a worker's question (needs_answer); the task runs again
                                     (a `## Scope` / `## Verify` section in answer or feedback replaces the spec's)
   board locked [<path> ...]         scopes of running tasks; exit 1 if a path is in one
   board final-guard                 run board.final_guard (default board.guard) on the whole tree now
+  board smoke <id>                  run the task's `## Smoke (after: ...)` block now
   board status | inspect | kill-cmd [<id>]
   board archive <name>              move the board to <plan_dir>/<name>/board when a feature is done
 setup:
@@ -74,6 +76,9 @@ def cmd_add(project: Project, store: Store, args: argparse.Namespace) -> None:
               "and `show` diffs the whole tree", file=sys.stderr)
     for problem in command_problems(project.root, [*verify_commands(spec), *section_commands(spec, "Guard")]):
         print(f"warning: {problem}", file=sys.stderr)
+    if items := context_files(spec):
+        for problem in render_context(project.root, items, project.board.get("context_max_kb", 64))[1]:
+            print(f"warning: {problem}", file=sys.stderr)
     tasks = store.all()
     if stale := stale_board_hint(tasks, spec_file):
         print(f"warning: {stale}", file=sys.stderr)
@@ -85,6 +90,12 @@ def cmd_add(project: Project, store: Store, args: argparse.Namespace) -> None:
             raise SystemExit(f"{option}: no task {', '.join(unknown)}")
     existing = [int(t.lstrip("T")) for t in known]
     task_id = f"T{max(existing, default=0) + 1:03d}"
+    if (smoke := smoke_after(spec)) is not None:
+        if unknown := [a for a in smoke if a not in known and a != task_id]:
+            print(f"warning: ## Smoke (after: ...) names unknown task(s) {', '.join(unknown)}", file=sys.stderr)
+        if not section_commands(spec, "Smoke"):
+            print("warning: ## Smoke (after: ...) has no fenced command block, so the board cannot run it",
+                  file=sys.stderr)
     store.save({
         "id": task_id, "title": title, "spec_file": str(spec_file.resolve()), "spec": spec, "worker": worker,
         "model": args.model, "idle_timeout": args.idle_timeout, "after": after, "status": PENDING,
@@ -297,10 +308,22 @@ def cmd_list(project: Project, store: Store, _: argparse.Namespace) -> None:
         if t.get("model"):
             worker = f"{worker}:{t['model']}"
         flags = flag_summary(task_flags(t, tasks))
+        added, deleted = task_lines(store, t)
+        lines = f"+{added}/-{deleted}" if t.get("result_tree") else ""
+        smoke = {True: "smoke ok", False: "smoke FAIL"}.get((t.get("smoke") or {}).get("passed"), "")
+        extra = "".join(f"{x}  " for x in (smoke, flags) if x)
         print(f"{t['id']}  {t['status']:<18} {worker:<8} round {len(t['feedback']) + 1}  {tokens:>9,} tok  "
-              f"{verify:<11}  {guard:<25}  {report:<9}  {flags + '  ' if flags else ''}{t['title']}")
+              f"{lines:>11}  {verify:<11}  {guard:<25}  {report:<9}  {extra}{t['title']}")
     if line := final_guard_line(store):
         print(line)
+
+
+def task_lines(store: Store, task: dict) -> tuple[int, int]:
+    """Lines the task added / deleted in its scope (the whole tree without a scope), all rounds."""
+    if not task.get("result_tree"):
+        return 0, 0
+    base = task.get("first_base_tree") or task["base_tree"]
+    return store.line_changes(base, task["result_tree"], scope_pathspec(scope_paths(task["spec"])) or None)
 
 
 def final_guard_line(store: Store) -> str:
@@ -464,6 +487,12 @@ def cmd_show(project: Project, store: Store, args: argparse.Namespace) -> None:
     model = f", model {task['model']}" if task.get("model") else ""
     print(f"{task['id']}  {task['status']}  [{store.worker_of(task)}{model}]  {task['title']}")
     print_flags(task, store.all())
+    runs = [u.get("total_tokens", 0) for u in task.get("usage", [])]
+    if runs:
+        added, deleted = task_lines(store, task)
+        per_line = f", ~{sum(runs) // max(1, added + deleted):,} tokens per changed line" if added + deleted else ""
+        print(f"tokens: {sum(runs):,} over {len(runs)} run(s) ({', '.join(f'{r:,}' for r in runs)}); "
+              f"changed lines +{added}/-{deleted}{per_line}")
     if any(f["kind"] == "damaged" for f in task.get("flags", [])):
         print(f"  -> `board restore {task['id']}` re-applies the task's saved changes to those files")
     if task.get("quota_note"):
@@ -482,7 +511,7 @@ def cmd_show(project: Project, store: Store, args: argparse.Namespace) -> None:
         print("\n=== Latest report\n" + task["reports"][-1])
         for issue in task.get("report_issues", []):
             print(f"warning: {issue}")
-    for key, label in (("verify", "Verify"), ("guard", "Guard")):
+    for key, label in (("verify", "Verify"), ("guard", "Guard"), ("smoke", "Smoke")):
         if task.get(key):
             v = task[key]
             print(f"\n=== {label} run by the board at {v['at']}: {'PASSED' if v['passed'] else 'FAILED'}")
@@ -492,6 +521,10 @@ def cmd_show(project: Project, store: Store, args: argparse.Namespace) -> None:
                 print("note: these Guard commands had already failed before the worker started "
                       "(baseline), so the failure is not necessarily the task's:\n  "
                       + "\n  ".join(v["preexisting"]))
+    if (deps := smoke_after(task["spec"])) is not None and not task.get("smoke"):
+        print(f"\n=== Smoke: the board runs it once {', '.join([*deps, task['id']])} are accepted")
+    if checklist := review_checklist(task["spec"]):
+        print(f"\n=== Review checklist (check each, then `board accept {task['id']} --checked`)\n{checklist}")
     if not task.get("result_tree"):
         return
     trees = (task.get("first_base_tree") or task["base_tree"], task["result_tree"])
@@ -520,6 +553,9 @@ def cmd_accept(project: Project, store: Store, args: argparse.Namespace) -> None
     current = store.snapshot()
     check_damage(store, current)
     task = store.load(args.id)
+    if review_checklist(task["spec"]) and not args.checked:
+        raise SystemExit(f"{task['id']} has a ## Review checklist (`board show {task['id']}`): go through it, then "
+                         f"`board accept {task['id']} --checked`.")
     damaged = [f for f in task.get("flags", []) if f["kind"] == "damaged"]
     if damaged and not args.force:
         print_flags(task)
@@ -532,6 +568,40 @@ def cmd_accept(project: Project, store: Store, args: argparse.Namespace) -> None
     set_flags(task, "damaged", [])  # the accepted state is the current one
     store.save(task)
     print(f"{task['id']} accepted")
+    run_smokes(project, store)
+
+
+def run_smokes(project: Project, store: Store, only: str | None = None) -> None:
+    """Run each `## Smoke (after: ...)` block whose tasks are all accepted and that has not run
+    yet (or, with `only`, that task's Smoke now). Prints and records the result in the task."""
+    tasks = store.all()
+    status = {t["id"]: t["status"] for t in tasks}
+    for t in tasks:
+        deps = smoke_after(t["spec"])
+        if deps is None or (only and t["id"] != only.upper()):
+            continue
+        need = [*deps, t["id"]]
+        if not only and (t.get("smoke") or not all(status.get(d) == ACCEPTED for d in need)):
+            continue
+        lines = section_commands(t["spec"], "Smoke")
+        if not lines:
+            continue
+        print(f"running the Smoke of {t['id']} (after {', '.join(need)})...", flush=True)
+        result = run_commands(project, store.dir / f"{t['id']}.smoke.log", lines)
+        store.update(t["id"], lambda fresh, result=result: fresh.update(smoke=result))
+        print(f"=== Smoke of {t['id']}: {'PASSED' if result['passed'] else 'FAILED'}")
+        for r in result["commands"]:
+            print(f"$ {r['command']}  (exit {r['exit']})\n{r['output']}")
+
+
+def cmd_smoke(project: Project, store: Store, args: argparse.Namespace) -> None:
+    """Run a task's `## Smoke (after: ...)` block now, whatever the state of those tasks."""
+    task = store.load(args.id)
+    if smoke_after(task["spec"]) is None:
+        raise SystemExit(f"{task['id']} has no `## Smoke (after: ...)` block; run a plain `## Smoke` yourself")
+    run_smokes(project, store, only=task["id"])
+    if not store.load(task["id"]).get("smoke", {}).get("passed"):
+        sys.exit(1)
 
 
 def cmd_restore(project: Project, store: Store, args: argparse.Namespace) -> None:
@@ -808,9 +878,11 @@ def main() -> None:
         sub.add_parser(name)
     sub.add_parser("kill-cmd").add_argument("id", nargs="?", help="task whose command to kill (needed when several run)")
     sub.add_parser("show").add_argument("id")
+    sub.add_parser("smoke").add_argument("id")
     p = sub.add_parser("accept")
     p.add_argument("id")
     p.add_argument("--force", action="store_true", help="accept although the task's files changed after it finished")
+    p.add_argument("--checked", action="store_true", help="confirm you went through the spec's ## Review checklist")
     p = sub.add_parser("restore")
     p.add_argument("id")
     p.add_argument("--overwrite", action="store_true",
@@ -858,12 +930,12 @@ def main() -> None:
         cmd_check_command(project, Store(project), args)
         return
     if args.cmd in ("add", "dispatch", "accept", "reject", "answer", "revert", "requeue", "kill-cmd", "archive",
-                    "restore", "final-guard"):
+                    "restore", "final-guard", "smoke"):
         lead_only(args.cmd)
     project = load()
     store = Store(project)
     {"add": cmd_add, "dispatch": cmd_dispatch, "status": cmd_status, "inspect": cmd_inspect,
      "kill-cmd": cmd_kill_cmd, "list": cmd_list, "show": cmd_show, "accept": cmd_accept, "restore": cmd_restore,
-     "final-guard": cmd_final_guard, "handoff": cmd_handoff,
+     "final-guard": cmd_final_guard, "handoff": cmd_handoff, "smoke": cmd_smoke,
      "reject": cmd_reject, "answer": cmd_answer, "locked": cmd_locked, "revert": cmd_revert, "requeue": cmd_requeue, "wait": cmd_wait,
      "archive": cmd_archive, "doctor": cmd_doctor}[args.cmd](project, store, args)

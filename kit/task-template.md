@@ -11,6 +11,11 @@ Files/directories the worker may create or modify:
 Read-only references (look, do not modify):
 - `<path>`: <why it is relevant, e.g. "existing module to copy the pattern from">
 
+## Context files (optional)
+Files the worker needs to read, pasted into its brief by the board (current content, numbered) so it does not explore. Prefer line ranges; the total is capped by `board.context_max_kb`:
+- `<path>:L<start>-L<end>`: <why, e.g. "the handler to imitate">
+- `<path>`
+
 ## Spec
 <Precise requirements. Include the exact names, signatures, interfaces, config keys, data shapes, and error behaviour the rest of the plan depends on. Paste the interface code if other tasks depend on it. Point to an existing example to imitate.>
 
@@ -37,10 +42,14 @@ Broader commands the board runs after Verify, e.g. the subproject's whole test s
 ```
 
 ## Smoke (optional)
-Commands that exercise the real external system on a tiny input (they may need network, credentials or a running service, so the board does not run them). The lead runs them before accepting:
+Commands that exercise the real external system on a tiny input (they may need network, credentials or a running service). With a plain `## Smoke` header the lead runs them before accepting. Write `## Smoke (after: T001,T002)` instead to have the board run them once those tasks and this one are accepted (result in `board list` / `show`):
 ```
 <smallest real run, e.g. one request / one item>
 ```
+
+## Review (optional, for the lead)
+What the lead must check by hand before accepting (`board show` prints it; `board accept <id> --checked` is required while it is here):
+- [ ] <e.g. "the error mapping keeps 404 for a missing device">
 
 ## Done when
 - <checkable criterion>

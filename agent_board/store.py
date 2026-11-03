@@ -106,6 +106,71 @@ def scope_paths(spec: str) -> list[str]:
     return paths
 
 
+def context_files(spec: str) -> list[tuple[str, int | None, int | None]]:
+    """The `## Context files` list: (path, first line, last line) per backticked `path` or
+    `path:L10-L40` (also `path:10-40`, `path:L7`); lines are None for the whole file."""
+    items = []
+    for line in section(spec, "Context files").splitlines():
+        stripped = line.strip()
+        if not stripped.startswith(("- ", "* ")):
+            continue
+        match = re.search(r"`([^`\s]+?)(?::L?(\d+)(?:-L?(\d+))?)?`", stripped)
+        if match:
+            start = int(match.group(2)) if match.group(2) else None
+            end = int(match.group(3)) if match.group(3) else start
+            items.append((match.group(1).removeprefix("./"), start, end))
+    return items
+
+
+def render_context(root: Path, items: list[tuple[str, int | None, int | None]],
+                   max_kb: float) -> tuple[str, list[str]]:
+    """The context files' current content, numbered, as brief text; and what went wrong (missing
+    file, range past its end, over `max_kb` in total: the rest is cut)."""
+    blocks, problems, used, limit = [], [], 0, int(max_kb * 1024)
+    for path, start, end in items:
+        file = root / path
+        if not file.is_file():
+            problems.append(f"context file `{path}` does not exist")
+            continue
+        lines = file.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+        first, last = (start or 1), (end or len(lines))
+        if start and (start < 1 or first > last or first > len(lines)):
+            problems.append(f"context `{path}:L{start}-L{end}`: the file has {len(lines)} lines")
+            continue
+        if last > len(lines):
+            problems.append(f"context `{path}:L{start}-L{end}`: the file has only {len(lines)} lines")
+            last = len(lines)
+        body = "\n".join(f"{n:>5}  {text}" for n, text in enumerate(lines[first - 1:last], first))
+        span = f"lines {first}-{last} of {len(lines)}" if start else f"{len(lines)} lines"
+        block = f"### `{path}` ({span})\n```\n{body}\n```"
+        size = len(block.encode("utf-8"))
+        if used + size > limit:
+            problems.append(f"context files exceed board.context_max_kb = {max_kb:g} KB; `{path}` and the rest "
+                            "are cut (name line ranges instead of whole files)")
+            room = max(0, limit - used)
+            if room > 200:
+                blocks.append(block.encode("utf-8")[:room].decode("utf-8", errors="ignore")
+                              + "\n```\n[cut: context size limit reached; open the file yourself if you need more]")
+            break
+        blocks.append(block)
+        used += size
+    return "\n\n".join(blocks), problems
+
+
+def smoke_after(spec: str) -> list[str] | None:
+    """Task ids in a `## Smoke (after: T001,T002)` header: the board runs that Smoke block once
+    those tasks (and the task itself) are accepted. None for a plain `## Smoke` (the lead runs it)."""
+    match = re.search(r"^##\s+Smoke\s*\(\s*after:\s*([^)]*)\)", spec, re.M | re.I)
+    if not match:
+        return None
+    return [t.strip().upper() for t in match.group(1).split(",") if t.strip()]
+
+
+def review_checklist(spec: str) -> str:
+    """The `## Review` section without HTML comments ('' when absent or empty)."""
+    return re.sub(r"<!--.*?-->", "", section(spec, "Review"), flags=re.S).strip()
+
+
 def parse_report(report: str) -> dict[str, str]:
     """The fields of a `WORKER REPORT` (see kit/worker-rules.md): `Verify` holds the command
     line followed by its pasted output."""
@@ -388,6 +453,16 @@ class Store:
     def changed_files(self, a: str, b: str, pathspec: list[str] | None = None) -> list[str]:
         return self.git("diff", "--name-only", a, b, *(["--", *pathspec] if pathspec else [])).splitlines()
 
+    def line_changes(self, a: str, b: str, pathspec: list[str] | None = None) -> tuple[int, int]:
+        """(lines added, lines deleted) between two trees; binary files count as 0."""
+        out = self.git("diff", "--numstat", a, b, *(["--", *pathspec] if pathspec else []))
+        added = deleted = 0
+        for line in out.splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+                added, deleted = added + int(parts[0]), deleted + int(parts[1])
+        return added, deleted
+
     def changes(self, a: str, b: str, pathspec: list[str] | None = None) -> list[tuple[str, str]]:
         """(status letter, path) of each file that differs between two trees; D = deleted in `b`."""
         out = self.git("diff", "--name-status", "-z", "--no-renames", a, b, *(["--", *pathspec] if pathspec else []))
@@ -458,6 +533,11 @@ class Store:
     def brief(self, task: dict) -> str:
         """Everything the worker needs: rules, spec, and any review feedback."""
         parts = [self.rules(), "---", f"# Task id: {task['id']}", task["spec"]]
+        if items := context_files(task["spec"]):
+            text, _ = render_context(self.project.root, items, self.project.board.get("context_max_kb", 64))
+            if text:
+                parts += ["---", "# Context files (pasted from the current tree for you: do not open them again)",
+                          text]
         for question, answer in zip(task.get("questions", []), task.get("answers", [])):
             parts += ["---", "# Your earlier question, and the lead's answer (follow it)", question,
                       "## Answer", answer]

@@ -27,6 +27,7 @@ DEFAULTS: dict = {
         "parallel": 1,             # tasks run at once when their Scopes do not overlap (`dispatch --parallel`)
         # final_guard: commands run once on the whole tree when the board empties (default: `guard`)
         "verify_serial": False,    # also run Verify under the Guard lock (never two Verify/Guard at once)
+        "context_max_kb": 64,      # size limit of the `## Context files` pasted into a brief
         "block_destructive": True,  # claude workers: a hook blocks git checkout/reset/... and deletes outside the scope
         # deleted files matching these are flagged (a Guard stays green when the failing test is gone)
         "test_globs": ["*_test.*", "test_*", "*.test.*", "*.spec.*", "tests/**", "__tests__/**"],
