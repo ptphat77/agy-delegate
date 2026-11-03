@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -15,7 +16,8 @@ from . import drivers, install
 from .dispatch import Dispatcher, commands, dispatcher_state, fmt, kill_procs, slots, verify_commands
 from .project import KIT_DIR, Project, load
 from .store import (ACCEPTED, CHANGES_REQUESTED, CLAIMABLE, LOCKING, NEEDS_ANSWER, OPEN, PENDING, REVERTED,
-                    Store, now, replace_sections, scope_pathspec, scope_paths, scopes_overlap, section_commands)
+                    Store, check_damage, now, replace_sections, scope_pathspec, scope_paths, scopes_overlap,
+                    section_commands, set_flags)
 
 # A line declaring a function or class (Python, JS/TS): changing one changes a public API
 SIGNATURE = re.compile(r"^\s*((async\s+)?def |class |(export\s+)?(default\s+)?(async\s+)?function |export\s+(const|class) )")
@@ -25,7 +27,8 @@ lead:
   board add <spec.md> [--worker W] [--model M] [--title T] [--idle-timeout MIN] [--after T001,T002]
   board dispatch [--watch] [--parallel N] [--task-timeout MIN] [--idle-timeout MIN]
   board wait [--timeout S]          block until no task is open (or no dispatcher is running)
-  board list | show <id> | accept <id> | reject <id> <feedback.md> | revert <id> [--all]
+  board list | show <id> | accept <id> [--force] | reject <id> <feedback.md> | revert <id> [--all]
+  board restore <id> [--overwrite]  re-apply a task's changes to its files that another task changed/deleted
   board requeue <id> [--worker W] [--model M]
   board answer <id> <answer.md>     answer a worker's question (needs_answer); the task runs again
                                     (a `## Scope` / `## Verify` section in answer or feedback replaces the spec's)
@@ -236,8 +239,27 @@ def cmd_list(project: Project, store: Store, _: argparse.Namespace) -> None:
         report = "" if "report_issues" not in t else "report ?" if t["report_issues"] else "report ok"
         if t.get("model"):
             worker = f"{worker}:{t['model']}"
+        flags = flag_summary(task_flags(t))
         print(f"{t['id']}  {t['status']:<18} {worker:<8} round {len(t['feedback']) + 1}  {tokens:>9,} tok  "
-              f"{verify:<11}  {guard:<25}  {report:<9}  {t['title']}")
+              f"{verify:<11}  {guard:<25}  {report:<9}  {flags + '  ' if flags else ''}{t['title']}")
+
+
+def task_flags(task: dict) -> list[dict]:
+    """The task's flags (`damaged`, destructive commands, deleted files...), most severe first."""
+    return sorted(task.get("flags", []), key=lambda f: f.get("severity") != "danger")
+
+
+def flag_summary(flags: list[dict]) -> str:
+    """Short marker for `list`: `DANGER:damaged,...` when a flag means lost work, else the kinds."""
+    if not flags:
+        return ""
+    kinds = ",".join(dict.fromkeys(f["kind"] for f in flags))
+    return f"DANGER:{kinds}" if any(f.get("severity") == "danger" for f in flags) else f"[{kinds}]"
+
+
+def print_flags(task: dict) -> None:
+    for f in task_flags(task):
+        print(f"{'DANGER' if f.get('severity') == 'danger' else 'flag'} ({f['kind']}): {f['message']}")
 
 
 def signature_changes(diff: str) -> list[str]:
@@ -261,6 +283,9 @@ def cmd_show(project: Project, store: Store, args: argparse.Namespace) -> None:
     task = store.load(args.id)
     model = f", model {task['model']}" if task.get("model") else ""
     print(f"{task['id']}  {task['status']}  [{store.worker_of(task)}{model}]  {task['title']}")
+    print_flags(task)
+    if any(f["kind"] == "damaged" for f in task.get("flags", [])):
+        print(f"  -> `board restore {task['id']}` re-applies the task's saved changes to those files")
     if task.get("quota_note"):
         print(f"\n=== Last run stopped on quota\n{task['quota_note']}")
     for change in task.get("model_history", []):
@@ -312,10 +337,52 @@ def cmd_show(project: Project, store: Store, args: argparse.Namespace) -> None:
 
 
 def cmd_accept(project: Project, store: Store, args: argparse.Namespace) -> None:
+    current = store.snapshot()
+    check_damage(store, current)
     task = store.load(args.id)
-    task["status"] = ACCEPTED
+    damaged = [f for f in task.get("flags", []) if f["kind"] == "damaged"]
+    if damaged and not args.force:
+        print_flags(task)
+        raise SystemExit(f"{task['id']}: its files changed after it finished (above). Restore them with "
+                         f"`board restore {task['id']}`, or accept the current state with --force.")
+    task.update(status=ACCEPTED, accepted_tree=current, accepted_at=now())
+    set_flags(task, "damaged", [])  # the accepted state is the current one
     store.save(task)
     print(f"{task['id']} accepted")
+
+
+def cmd_restore(project: Project, store: Store, args: argparse.Namespace) -> None:
+    """Re-apply the task's saved changes to the files flagged as damaged (or its whole scope).
+
+    The patch from the task's base to its result is applied only when it applies cleanly;
+    --overwrite instead writes those files exactly as the task left them (or as accepted).
+    """
+    task = store.load(args.id)
+    if not task.get("result_tree"):
+        raise SystemExit(f"{task['id']} has no submitted changes")
+    damaged = next((f for f in task.get("flags", []) if f["kind"] == "damaged"), None)
+    pathspec = damaged["files"] if damaged else scope_pathspec(scope_paths(task["spec"]))
+    if not pathspec:
+        raise SystemExit(f"{task['id']} has no scope and no damage flag: nothing to restore")
+    target = (task.get("accepted_tree") if task["status"] == ACCEPTED else None) or task["result_tree"]
+    source = store.snapshot() if args.overwrite else (task.get("first_base_tree") or task["base_tree"])
+    patch = store.dir / f"{task['id']}.restore.patch"
+    store.git("diff", "--binary", f"--output={patch}", source, target, "--", *pathspec)
+    try:
+        if not patch.stat().st_size:
+            print(f"{task['id']}: nothing to restore")
+            return
+        try:
+            store.git("apply", "--check", str(patch))
+        except subprocess.CalledProcessError as exc:
+            raise SystemExit(f"{task['id']}: the saved changes do not apply cleanly, nothing changed:\n"
+                             f"{exc.stderr.strip()}\nRun `board restore {task['id']} --overwrite` to write these "
+                             "files as the task left them (later edits to them are lost).")
+        store.git("apply", str(patch))
+    finally:
+        patch.unlink(missing_ok=True)
+    left = check_damage(store).get(task["id"])
+    print(f"{task['id']} restored" + (f"; still differing: {', '.join(left)}" if left else ""))
 
 
 def cmd_reject(project: Project, store: Store, args: argparse.Namespace) -> None:
@@ -511,8 +578,14 @@ def main() -> None:
     for name in ("status", "inspect", "list", "doctor"):
         sub.add_parser(name)
     sub.add_parser("kill-cmd").add_argument("id", nargs="?", help="task whose command to kill (needed when several run)")
-    for name in ("show", "accept"):
-        sub.add_parser(name).add_argument("id")
+    sub.add_parser("show").add_argument("id")
+    p = sub.add_parser("accept")
+    p.add_argument("id")
+    p.add_argument("--force", action="store_true", help="accept although the task's files changed after it finished")
+    p = sub.add_parser("restore")
+    p.add_argument("id")
+    p.add_argument("--overwrite", action="store_true",
+                   help="write the damaged files as the task left them even if its changes do not apply cleanly")
     p = sub.add_parser("revert")
     p.add_argument("id")
     p.add_argument("--all", action="store_true", help="also revert changes outside the task's scope")
@@ -547,11 +620,12 @@ def main() -> None:
             return  # a hook must never get in the way outside a board project
         cmd_check_edit(project, Store(project), args)
         return
-    if args.cmd in ("add", "dispatch", "accept", "reject", "answer", "revert", "requeue", "kill-cmd", "archive"):
+    if args.cmd in ("add", "dispatch", "accept", "reject", "answer", "revert", "requeue", "kill-cmd", "archive",
+                    "restore"):
         lead_only(args.cmd)
     project = load()
     store = Store(project)
     {"add": cmd_add, "dispatch": cmd_dispatch, "status": cmd_status, "inspect": cmd_inspect,
-     "kill-cmd": cmd_kill_cmd, "list": cmd_list, "show": cmd_show, "accept": cmd_accept,
+     "kill-cmd": cmd_kill_cmd, "list": cmd_list, "show": cmd_show, "accept": cmd_accept, "restore": cmd_restore,
      "reject": cmd_reject, "answer": cmd_answer, "locked": cmd_locked, "revert": cmd_revert, "requeue": cmd_requeue, "wait": cmd_wait,
      "archive": cmd_archive, "doctor": cmd_doctor}[args.cmd](project, store, args)

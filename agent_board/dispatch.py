@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -31,8 +32,8 @@ from . import drivers
 from .drivers import Driver, RunState
 from .project import Project
 from .store import (CHANGES_REQUESTED, CLAIMABLE, IN_PROGRESS, NEEDS_ANSWER, OPEN, PENDING, SUBMITTED,
-                    WORKER_FAILED, Store, now, parse_report, read_json, report_issues, retry, scope_pathspec,
-                    scope_paths, scopes_overlap, section_commands)
+                    WORKER_FAILED, Store, check_damage, now, parse_report, read_json, report_issues, retry,
+                    scope_pathspec, scope_paths, scopes_overlap, section_commands, set_flags)
 
 POLL_S = float(os.environ.get("BOARD_POLL_S", 5))  # tests shorten it
 STALE_S = 90  # a dispatcher silent for this long is considered dead
@@ -144,6 +145,40 @@ def child_env(base: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
+def run_commands(project: Project, log_path: Path, lines: list[str], timeout_min: float | None = None) -> dict:
+    """Run command lines one by one from the repo root, writing their output to `log_path`;
+    return {passed, at, commands} for the task JSON. With `board.test_count_regex` set, each
+    command also records `test_count`: the sum of the regex's first group over its whole output."""
+    shell = verify_shell(project.board.get("verify_shell"))
+    env = {k: v for k, v in child_env().items() if not k.startswith("BOARD_")}
+    timeout_min = timeout_min or project.board["idle_timeout"]
+    count_regex = project.board.get("test_count_regex") or ""
+    results = []
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(log_path, "wb") as log:
+        for line in lines:
+            log.seek(0, os.SEEK_END)  # the previous command wrote through its own handle
+            log.write(f"$ {line}\n".encode())
+            log.flush()
+            start = log.tell()
+            proc = subprocess.Popen([*shell, line], cwd=project.root, stdin=subprocess.DEVNULL,
+                                    stdout=log, stderr=subprocess.STDOUT, env=env)
+            try:
+                code = proc.wait(timeout=timeout_min * 60)
+            except subprocess.TimeoutExpired:
+                kill_procs([*descendants(proc.pid), psutil.Process(proc.pid)])
+                code = "timeout"
+            log.flush()
+            with open(log.name, "rb") as f:
+                f.seek(start)
+                text = f.read().decode("utf-8", errors="replace").strip()
+            result = {"command": line, "exit": code, "output": "\n".join(text.splitlines()[-15:])}
+            if count_regex:
+                result["test_count"] = sum(int(m) for m in re.findall(count_regex, text) if str(m).isdigit())
+            results.append(result)
+    return {"passed": all(r["exit"] == 0 for r in results), "at": now(), "commands": results}
+
+
 # ---------------------------------------------------------------- one task
 
 class Dispatcher:
@@ -155,6 +190,7 @@ class Dispatcher:
         self._slots: dict[str, dict] = {}       # task id -> its heartbeat state
         self._beat_lock = threading.Lock()
         self._guard_lock = threading.Lock()     # Guard commands are broad: never two at once
+        self._damage_lock = threading.Lock()    # one cross-task damage check at a time
         self.exhausted: set[str] = set()        # quota keys ("worker (model m)") out of quota this run
 
     # -- heartbeat
@@ -301,18 +337,20 @@ class Dispatcher:
         usage.setdefault("total_tokens", usage.get("input_tokens", 0) + usage.get("output_tokens", 0))
         task.setdefault("usage", []).append(usage)
         if "WORKER REPORT" in response:
-            task.update(status=SUBMITTED, result_tree=store.snapshot())
+            self.submit(task, SUBMITTED)
             report = response[response.index("WORKER REPORT"):].strip().removesuffix("```").strip()  # models copy the template's fence
             task["reports"].append(report)
             self.check_report(task, report)
             store.save(task)
             self.verify(task)
+            self.check_others(task)
             return "done"
         if "WORKER QUESTION" in response:
             question = response[response.index("WORKER QUESTION"):].strip().removesuffix("```").strip()
-            task.update(status=NEEDS_ANSWER, result_tree=store.snapshot())
+            self.submit(task, NEEDS_ANSWER)
             task.setdefault("questions", []).append(question)
             store.save(task)
+            self.check_others(task)
             return "done"
         errors = stderr + st.error + "\n".join(st.tail[-20:])
         markers = [m.lower() for m in driver.markers()]
@@ -327,11 +365,25 @@ class Dispatcher:
             task["attempt"] += 1
             store.save(task)
             return "retry"
-        task.update(status=WORKER_FAILED, result_tree=store.snapshot())
+        self.submit(task, WORKER_FAILED)
         task["reports"].append(f"NO REPORT after {task['attempt']} worker runs. Last output:\n"
                                f"{response[-2000:] or st.error or stderr[-2000:]}")
         store.save(task)
+        self.check_others(task)
         return "done"
+
+    def submit(self, task: dict, status: str) -> None:
+        """End a worker run: snapshot the tree the task now owns and drop its stale damage flags."""
+        task.update(status=status, result_tree=self.store.snapshot(), submitted_at=now())
+        set_flags(task, "damaged", [])
+
+    def check_others(self, task: dict) -> None:
+        """After a run, check that no finished task's files changed (see `check_damage`). Tasks
+        this dispatcher is still handling are skipped: their threads hold their JSON."""
+        with self._damage_lock:
+            with self._beat_lock:
+                busy = set(self._slots) - {task["id"]}
+            check_damage(self.store, task["result_tree"], skip=busy | {task["id"]})
 
     def on_quota(self, task: dict) -> None:
         """Mark the task's worker+model as exhausted and, when the worker lists `quota_fallback`
@@ -361,31 +413,10 @@ class Dispatcher:
 
     def run_commands(self, task: dict, lines: list[str], label: str) -> dict:
         """Run command lines from the repo root; return {passed, at, commands} for the task JSON."""
-        shell = verify_shell(self.project.board.get("verify_shell"))
-        env = {k: v for k, v in child_env().items() if not k.startswith("BOARD_")}
-        stem = self.store.dir / f"{task['id']}-r{len(task['feedback']) + 1}"
-        results = []
         self.beat(task["id"], {"task": task["id"], "worker": label.lower(), "attempt": task["attempt"],
                                "started": time.time(), "last_activity": time.time(), "step": f"running {label}"})
-        with open(stem.with_suffix(f".{label.lower()}.log"), "wb") as log:
-            for line in lines:
-                log.seek(0, os.SEEK_END)  # the previous command wrote through its own handle
-                log.write(f"$ {line}\n".encode())
-                log.flush()
-                start = log.tell()
-                proc = subprocess.Popen([*shell, line], cwd=self.project.root, stdin=subprocess.DEVNULL,
-                                        stdout=log, stderr=subprocess.STDOUT, env=env)
-                try:
-                    code = proc.wait(timeout=self.idle_timeout * 60)
-                except subprocess.TimeoutExpired:
-                    kill_procs([*descendants(proc.pid), psutil.Process(proc.pid)])
-                    code = "timeout"
-                log.flush()
-                with open(log.name, "rb") as f:
-                    f.seek(start)
-                    output = f.read().decode("utf-8", errors="replace").strip().splitlines()
-                results.append({"command": line, "exit": code, "output": "\n".join(output[-15:])})
-        return {"passed": all(r["exit"] == 0 for r in results), "at": now(), "commands": results}
+        log = self.store.dir / f"{task['id']}-r{len(task['feedback']) + 1}.{label.lower()}.log"
+        return run_commands(self.project, log, lines, self.idle_timeout)
 
     def baseline(self, task: dict) -> None:
         """Run the Guard before the worker starts (first round only, `board.guard_baseline`), so

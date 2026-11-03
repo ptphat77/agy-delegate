@@ -52,8 +52,11 @@ def run(cwd, *args, check=True, env=None):
 
 @pytest.fixture
 def project(tmp_path):
-    root = tmp_path / "proj"
-    root.mkdir()
+    return make_project(tmp_path / "proj")
+
+
+def make_project(root):
+    root.mkdir(parents=True)
     for args in (["init", "-q", "-b", "main"], ["config", "user.email", "t@t"], ["config", "user.name", "t"]):
         subprocess.run(["git", *args], cwd=root, check=True)
     (root / "README.md").write_text("x\n")

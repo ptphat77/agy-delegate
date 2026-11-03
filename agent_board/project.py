@@ -38,7 +38,7 @@ def find_root(start: Path | None = None) -> Path:
     try:
         out = subprocess.run(
             ["git", "-C", str(start or Path.cwd()), "rev-parse", "--show-toplevel"],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", check=True,
         ).stdout.strip()
     except (subprocess.CalledProcessError, FileNotFoundError):
         raise SystemExit("Not inside a git repository (the board snapshots the working tree with git). "

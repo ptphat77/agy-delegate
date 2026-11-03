@@ -16,6 +16,7 @@ from .project import KIT_DIR, Project
 PENDING, IN_PROGRESS, SUBMITTED = "pending", "in_progress", "submitted"
 CHANGES_REQUESTED, ACCEPTED, WORKER_FAILED, REVERTED = "changes_requested", "accepted", "worker_failed", "reverted"
 NEEDS_ANSWER = "needs_answer"  # the worker stopped with a question for the lead
+DAMAGE_CHECKED = (SUBMITTED, ACCEPTED, NEEDS_ANSWER)  # finished tasks whose files later tasks must not touch
 CLAIMABLE = (CHANGES_REQUESTED, PENDING)  # fixes are picked up before new work
 OPEN = (PENDING, IN_PROGRESS, CHANGES_REQUESTED)
 LOCKING = (IN_PROGRESS, NEEDS_ANSWER)  # tasks whose scope the lead must not edit
@@ -161,6 +162,123 @@ def scope_pathspec(paths: list[str]) -> list[str]:
     return [f":(glob){p}" if any(c in p for c in "*?[") else p for p in paths]
 
 
+def glob_match(path: str, pattern: str) -> bool:
+    """gitignore-style match: a pattern without '/' matches the file name in any directory,
+    `dir/**` everything below dir (at any depth), `**/` any number of directories."""
+    pattern = pattern.strip().removeprefix("./")
+    if not pattern:
+        return False
+    if "/" not in pattern:
+        target = path.rsplit("/", 1)[-1]
+    else:
+        target = path
+        if pattern.endswith("/**"):
+            pattern = pattern[:-3] + "/**/*"
+        if not pattern.startswith(("**/", "/")):
+            pattern = "**/" + pattern  # `tests/**` matches a tests/ folder at any depth
+        pattern = pattern.lstrip("/")
+    return re.fullmatch(_glob_regex(pattern), target) is not None
+
+
+def in_scope(path: str, scope: list[str]) -> bool:
+    """True if a file lies inside one of the scope paths (a scope path may be a glob)."""
+    for s in scope:
+        prefix = _literal_prefix(s)
+        if s != prefix and re.fullmatch(_glob_regex(s) + "(?:/.*)?", path):
+            return True
+        if prefix and s == prefix and (path == prefix or path.startswith(prefix + "/")):
+            return True
+    return False
+
+
+def _glob_regex(pattern: str) -> str:
+    """Regex for a glob: `*` and `?` stay in one directory, `**` crosses them."""
+    out, i = "", 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out, i = out + "(?:.*/)?", i + 3
+        elif pattern.startswith("**", i):
+            out, i = out + ".*", i + 2
+        elif pattern[i] == "*":
+            out, i = out + "[^/]*", i + 1
+        elif pattern[i] == "?":
+            out, i = out + "[^/]", i + 1
+        else:
+            out, i = out + re.escape(pattern[i]), i + 1
+    return out
+
+
+def set_flags(task: dict, kind: str, flags: list[dict]) -> bool:
+    """Replace the task's flags of one kind; returns False when nothing changed."""
+    key = lambda fs: [(f.get("severity"), f.get("message"), f.get("files")) for f in fs]
+    old = [f for f in task.get("flags", []) if f["kind"] == kind]
+    if key(old) == key(flags):
+        return False
+    task["flags"] = ([f for f in task.get("flags", []) if f["kind"] != kind]
+                     + [{"kind": kind, "at": now(), **f} for f in flags])
+    return True
+
+
+def flag(severity: str, message: str, files: list[str] | None = None, **extra) -> dict:
+    """A flag shown by `list` / `show`; severity is `danger` (lost or destroyed work) or `warn`."""
+    return {"severity": severity, "message": message, "files": files or [], **extra}
+
+
+def check_damage(store: "Store", current: str | None = None, skip: set[str] | frozenset = frozenset()) -> dict[str, list[str]]:
+    """Flag finished tasks whose scope files changed after they finished.
+
+    A submitted / accepted / needs_answer task owns the state of its scope files at that moment
+    (`result_tree`, or `accepted_tree` once accepted). A later difference is legitimate only when
+    it lies in the scope of a task claimed afterwards (follow-up work, e.g. `--after`). Anything
+    else gets a `damaged` flag naming the files and the tasks that ran meanwhile (first the ones
+    whose own diff touched the file). Returns {task id: damaged files}. Flags are recomputed each
+    time, so a file restored to its state clears the flag. Tasks without a scope are not checked.
+    """
+    tasks = store.all()
+    current = current or store.snapshot()
+    touched_cache: dict[str, set[str]] = {}
+
+    def touched(x: dict) -> set[str]:
+        if x["id"] not in touched_cache:
+            base, result = x.get("base_tree"), x.get("result_tree")
+            touched_cache[x["id"]] = set(store.changed_files(base, result)) if base and result else set()
+        return touched_cache[x["id"]]
+
+    found: dict[str, list[str]] = {}
+    for t in tasks:
+        if t["id"] in skip or t["status"] not in DAMAGE_CHECKED or not t.get("result_tree"):
+            continue
+        scope = scope_paths(t["spec"])
+        if not scope:
+            continue
+        accepted = t["status"] == ACCEPTED and t.get("accepted_tree")
+        since = t["accepted_tree"] if accepted else t["result_tree"]
+        mark = (t.get("accepted_at") if accepted else t.get("submitted_at")) or t.get("updated", "")
+        others = [x for x in tasks if x["id"] != t["id"]]
+        later = [x for x in others if (x.get("claimed") or "") >= mark and scope_paths(x["spec"])]
+        hits = [(s, p) for s, p in store.changes(since, current, scope_pathspec(scope))
+                if not any(in_scope(p, scope_paths(x["spec"])) for x in later)]
+        flags = []
+        if hits:
+            files = [p for _, p in hits]
+            ran = [x for x in others if x["status"] == IN_PROGRESS or (x.get("claimed") or "") >= mark
+                   or (x.get("submitted_at") or "") >= mark]
+            strong = [x["id"] for x in ran if touched(x) & set(files)]
+            strong += [x["id"] for x in others if x["id"] not in strong and any(
+                t["id"] in h.get("affects", []) for h in x.get("destructive", []))]
+            weak = [x["id"] for x in ran if x["id"] not in strong]
+            suspects = strong or weak
+            detail = ", ".join(p + (" (deleted)" if s == "D" else "") for s, p in hits)
+            during = f"during {', '.join(suspects)}" if suspects else "by the lead or an unknown process"
+            flags.append(flag("danger" if any(s == "D" for s, _ in hits) else "warn",
+                              f"files changed after {'accept' if accepted else 'submit'}, {during}: {detail}",
+                              files, suspects=suspects))
+            found[t["id"]] = files
+        if set_flags(dict(t), "damaged", flags):
+            store.update(t["id"], lambda fresh, flags=flags: set_flags(fresh, "damaged", flags))
+    return found
+
+
 class Store:
     def __init__(self, project: Project):
         self.project = project
@@ -170,7 +288,7 @@ class Store:
 
     def git(self, *args: str, env: dict[str, str] | None = None) -> str:
         result = subprocess.run(
-            ["git", "-C", str(self.project.root), "-c", "core.safecrlf=false", *args],
+            ["git", "-C", str(self.project.root), "-c", "core.safecrlf=false", "-c", "core.quotepath=false", *args],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
             env=env, check=True,
         )
@@ -197,6 +315,12 @@ class Store:
 
     def changed_files(self, a: str, b: str, pathspec: list[str] | None = None) -> list[str]:
         return self.git("diff", "--name-only", a, b, *(["--", *pathspec] if pathspec else [])).splitlines()
+
+    def changes(self, a: str, b: str, pathspec: list[str] | None = None) -> list[tuple[str, str]]:
+        """(status letter, path) of each file that differs between two trees; D = deleted in `b`."""
+        out = self.git("diff", "--name-status", "-z", "--no-renames", a, b, *(["--", *pathspec] if pathspec else []))
+        parts = out.split("\0")
+        return [(parts[i][:1], parts[i + 1]) for i in range(0, len(parts) - 1, 2)]
 
     def board_ignored(self) -> bool:
         probe = self.dir / "T000.json"
@@ -227,6 +351,14 @@ class Store:
     def save(self, task: dict) -> None:
         task["updated"] = now()
         self.write_json(self.path(task["id"]), task)
+
+    def update(self, task_id: str, change) -> dict:
+        """Re-read a task, apply `change(task)` and save it unless it returns False. Keeps the
+        window in which another process (lead or dispatcher) could write the same file short."""
+        task = self.load(task_id)
+        if change(task) is not False:
+            self.save(task)
+        return task
 
     def all(self) -> list[dict]:
         if not self.dir.exists():
