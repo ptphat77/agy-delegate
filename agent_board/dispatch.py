@@ -18,6 +18,7 @@ tasks whose `## Scope` paths do not overlap; a task without parseable scope runs
 from __future__ import annotations
 
 import concurrent.futures
+import json
 import os
 import re
 import subprocess
@@ -31,9 +32,10 @@ import psutil
 from . import drivers
 from .drivers import Driver, RunState
 from .project import Project
-from .store import (CHANGES_REQUESTED, CLAIMABLE, IN_PROGRESS, NEEDS_ANSWER, OPEN, PENDING, SUBMITTED,
-                    WORKER_FAILED, Store, check_damage, now, parse_report, read_json, report_issues, retry,
-                    scope_pathspec, scope_paths, scopes_overlap, section_commands, set_flags)
+from .store import (ACCEPTED, CHANGES_REQUESTED, CLAIMABLE, IN_PROGRESS, LOCKING, NEEDS_ANSWER, OPEN, PENDING,
+                    SUBMITTED, WORKER_FAILED, Store, check_damage, destructive_commands, flag, glob_match, in_scope,
+                    now, parse_report, read_json, report_issues, retry, scope_pathspec, scope_paths, scopes_overlap,
+                    section_commands, set_flags)
 
 POLL_S = float(os.environ.get("BOARD_POLL_S", 5))  # tests shorten it
 STALE_S = 90  # a dispatcher silent for this long is considered dead
@@ -119,6 +121,12 @@ def preexisting_failures(task: dict) -> list[str]:
     """Guard commands that failed after the task and had already failed in the baseline run
     (before the worker started). Empty without a baseline."""
     return sorted(failed_commands(task.get("guard")) & failed_commands(task.get("guard_baseline")))
+
+
+def test_count(result: dict | None) -> int | None:
+    """Tests counted in a Verify/Guard result by `board.test_count_regex` (None when not counted)."""
+    counts = [c["test_count"] for c in (result or {}).get("commands", []) if "test_count" in c]
+    return sum(counts) if counts else None
 
 
 def verify_shell(conf: list[str] | None) -> list[str]:
@@ -254,6 +262,8 @@ class Dispatcher:
         conf = self.project.worker_conf(store.worker_of(task))
         model = drivers.resolve_model(conf, task.get("model"))
         cmd = driver.build(exe, model, self.task_timeout, brief_file)
+        if isinstance(driver, drivers.Claude) and self.project.board.get("block_destructive", True):
+            cmd += ["--settings", str(self.write_command_hook(stem))]
         idle_min = task.get("idle_timeout") or self.idle_timeout
         env = {**child_env(), **(conf.get("env") or {}), "BOARD_WORKER": "1", "BOARD_TASK": task["id"]}
 
@@ -326,7 +336,38 @@ class Dispatcher:
                 elif cmd_killed_at is not None and time.time() - cmd_killed_at > idle_min * 60:
                     kill_worker(f"killed worker: silent for {fmt(time.time() - state['last_activity'])}")
                     break
+        if st.commands:
+            stem.with_suffix(".commands.log").write_text("\n".join(st.commands) + "\n", encoding="utf-8")
         return st, err_path.read_text(encoding="utf-8", errors="replace")
+
+    def write_command_hook(self, stem: Path) -> Path:
+        """Claude Code settings for one worker run: a PreToolUse hook that blocks destructive shell
+        commands (`board check-command`) before they run. Paths are quoted for folders with spaces."""
+        board_py = (Path(__file__).resolve().parents[1] / "board.py").as_posix()
+        command = f'"{Path(sys.executable).as_posix()}" "{board_py}" check-command'
+        settings = {"hooks": {"PreToolUse": [{"matcher": "Bash|PowerShell",
+                                              "hooks": [{"type": "command", "command": command, "timeout": 30}]}]}}
+        path = stem.with_suffix(".settings.json")
+        path.write_text(json.dumps(settings, indent=2), encoding="utf-8")
+        return path
+
+    def check_commands(self, task: dict, commands: list[str]) -> None:
+        """Flag destructive commands of this run (see `destructive_commands`). Each hit records in
+        `affects` the other unfinished or finished tasks whose scope its paths touch."""
+        hits = destructive_commands(commands, scope_paths(task["spec"]), self.project.root)
+        if not hits:
+            return
+        others = [t for t in self.store.all() if t["id"] != task["id"]
+                  and t["status"] in (*LOCKING, SUBMITTED, ACCEPTED, NEEDS_ANSWER)]
+        for hit in hits:
+            hit["affects"] = [t["id"] for t in others
+                              if "." in hit["paths"] or scopes_overlap(hit["paths"], scope_paths(t["spec"]))]
+            hit["at"] = now()
+        task.setdefault("destructive", []).extend(hits)
+        set_flags(task, "destructive", [
+            flag("danger", f"ran `{h['command'][:160]}` ({h['reason']}"
+                 + (f"; touches the scope of {', '.join(h['affects'])}" if h["affects"] else "") + ")",
+                 h["paths"], affects=h["affects"]) for h in task["destructive"]])
 
     def finish(self, task: dict, driver: Driver, st: RunState, stderr: str) -> str:
         """Record one worker run. Returns 'done', 'retry' or 'quota'.
@@ -336,6 +377,7 @@ class Dispatcher:
         usage = dict(st.usage)
         usage.setdefault("total_tokens", usage.get("input_tokens", 0) + usage.get("output_tokens", 0))
         task.setdefault("usage", []).append(usage)
+        self.check_commands(task, st.commands)
         if "WORKER REPORT" in response:
             self.submit(task, SUBMITTED)
             report = response[response.index("WORKER REPORT"):].strip().removesuffix("```").strip()  # models copy the template's fence
@@ -408,6 +450,30 @@ class Dispatcher:
         in_scope = store.changed_files(task["base_tree"], result, scope or None)
         changed = store.changed_files(task.get("first_base_tree") or task["base_tree"], result)
         task.update(report_fields=fields, report_issues=report_issues(fields, in_scope, changed))
+        self.check_deletions(task)
+
+    def check_deletions(self, task: dict) -> None:
+        """Flag files this run deleted outside its scope (the worst scope violation) and deleted
+        test files (`board.test_globs`): a Guard stays green when the failing test is gone.
+        Files in the scope of a task that ran at the same time are that task's business."""
+        scope = scope_paths(task["spec"])
+        claimed = task.get("claimed") or ""
+        parallel = [scope_paths(t["spec"]) for t in self.store.all() if t["id"] != task["id"]
+                    and (t["status"] == IN_PROGRESS or (t.get("submitted_at") or "") >= claimed)]
+        deleted = [p for s, p in self.store.changes(task["base_tree"], task["result_tree"]) if s == "D"
+                   and not any(other and in_scope(p, other) for other in parallel)]
+        outside = [p for p in deleted if scope and not in_scope(p, scope)]
+        set_flags(task, "deleted", [flag("danger", f"deleted outside its scope: {', '.join(outside)}", outside)]
+                  if outside else [])
+        globs = self.project.board.get("test_globs") or []
+        tests = [p for p in deleted if any(glob_match(p, g) for g in globs)]
+        tests_out = [p for p in tests if p in outside]
+        tests_in = [p for p in tests if p not in outside]
+        set_flags(task, "tests", [
+            *([flag("danger", f"deleted test files outside its scope: {', '.join(tests_out)}", tests_out)]
+              if tests_out else []),
+            *([flag("warn", f"deleted test files in its scope (check the spec asked for it): "
+                            f"{', '.join(tests_in)}", tests_in)] if tests_in else [])])
 
     # -- verify / guard
 
@@ -446,6 +512,10 @@ class Dispatcher:
             task["guard"]["preexisting"] = preexisting_failures(task)
         else:
             task.pop("guard", None)
+        before, after = test_count(task.get("guard_baseline")), test_count(task.get("guard"))
+        set_flags(task, "test_count", [flag("warn", f"the Guard ran fewer tests than before the worker started: "
+                                                    f"{before} -> {after}")]
+                  if before is not None and after is not None and after < before else [])
         self.store.save(task)
 
     # -- loop

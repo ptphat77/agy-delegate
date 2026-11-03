@@ -104,3 +104,44 @@ def test_parse_report_keeps_verify_output_and_paths():
     assert store_mod.report_issues(fields, ["src/a.py", "src/b/c.py"], ["src/a.py", "src/b/c.py"]) == []
     assert store_mod.report_issues({**fields, "Verify": "pytest -q"}, [], ["src/a.py", "src/b/c.py"]) == [
         "report has no Verify output under the command"]
+
+
+from agent_board.store import destructive_commands, glob_match, in_scope
+
+
+@pytest.mark.parametrize("path,pattern,expected", [
+    ("pkg/api/user_test.go", "*_test.*", True),
+    ("web/src/a.test.tsx", "*.test.*", True),
+    ("tests/unit/test_x.py", "tests/**", True),
+    ("backend/tests/x.py", "tests/**", True),
+    ("src/__tests__/a.ts", "__tests__/**", True),
+    ("src/testing.py", "test_*", False),
+    ("src/contest.go", "*_test.*", False),
+])
+def test_glob_match(path, pattern, expected):
+    assert glob_match(path, pattern) is expected
+
+
+def test_in_scope_handles_dirs_files_and_globs():
+    assert in_scope("backend/api/user.go", ["backend/api"])
+    assert not in_scope("backend/apix/user.go", ["backend/api"])
+    assert in_scope("web/a.test.ts", ["web/*.ts"])
+    assert not in_scope("web/sub/a.ts", ["web/*.ts"])
+
+
+def test_destructive_commands(tmp_path):
+    scope = ["backend/api/user.go", "backend/api/user_test.go"]
+    hits = lambda cmd: destructive_commands([cmd], scope, tmp_path)
+    assert hits("git checkout -- backend/api/")[0] == {
+        "command": "git checkout -- backend/api/", "reason": "git checkout", "paths": ["backend/api"]}
+    assert hits("cd backend; git restore api/order.go")[0]["paths"] == ["backend/api/order.go"]
+    assert hits("git stash")[0]["paths"] == ["."]
+    assert hits("git -C backend clean -fd")[0]["reason"] == "git clean"
+    assert hits("git stash list") == [] and hits("git status; git diff") == []
+    assert hits("rm backend/api/order.go")[0]["paths"] == ["backend/api/order.go"]
+    assert hits("rm -f backend/api/user.go") == []  # inside the scope
+    assert hits('Remove-Item -Recurse "backend\api"')[0]["reason"] == "deletes files outside the scope"
+    assert hits("mv backend/api/order.go /tmp/x")[0]["reason"] == "moves files outside the scope"
+    assert hits("rm -rf /tmp/build $env:TEMP/x") == []  # outside the repo / unknown
+    assert hits("cd backend; go test ./... && rm api/user_test.go") == []
+    assert destructive_commands(["rm other.txt"], [], tmp_path) == []  # no scope: cannot judge deletes

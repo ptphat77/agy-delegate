@@ -12,6 +12,9 @@ verify = true                # after a report, run the spec's ## Verify block an
 guard = []                   # broad checks run after Verify for every task, e.g. ["uv run pytest -q"]
 guard_baseline = false       # run the Guard once before the worker starts, so `list` can flag "guard FAIL (pre-existing)"
 parallel = 1                 # tasks run at once when their ## Scope paths do not overlap
+# block_destructive = true   # claude workers: a hook blocks git checkout/reset/... and deletes outside the scope
+# test_globs = ["*_test.*", "test_*", "*.test.*", "*.spec.*", "tests/**", "__tests__/**"]  # deleted tests are flagged
+# test_count_regex = "(\\d+) passed"  # count tests in Guard output; fewer than the baseline is flagged (needs guard_baseline)
 
 [lead]
 agents = [{{LEADS}}]         # informational; `board init --lead ...` writes their entry points

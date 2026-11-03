@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 import subprocess
 import tempfile
@@ -206,6 +207,76 @@ def _glob_regex(pattern: str) -> str:
         else:
             out, i = out + re.escape(pattern[i]), i + 1
     return out
+
+
+_SEGMENTS = re.compile(r"\s*(?:&&|\|\||;|\||\r?\n)\s*")
+_TOKENS = re.compile(r'"[^"]*"|\'[^\']*\'|\S+')
+GIT_DESTRUCTIVE = {"checkout", "restore", "reset", "stash", "clean", "rm", "switch"}
+DELETERS = {"rm", "del", "erase", "rd", "rmdir", "remove-item", "ri", "unlink", "rimraf",
+            "mv", "move", "move-item", "mi"}
+MOVERS = {"mv", "move", "move-item", "mi"}
+
+
+def _repo_path(root: Path, cwd: str, arg: str) -> str | None:
+    """`arg` as a path relative to the repo root ('.' for the root), or None when it points
+    outside the repo or cannot be resolved statically (variables, ~)."""
+    arg = arg.replace("\\", "/")
+    if not arg or arg[0] in "$~%":
+        return None
+    if re.match(r"^[A-Za-z]:/", arg) or arg.startswith("/"):
+        try:
+            rel = Path(arg).resolve().relative_to(root.resolve()).as_posix()
+        except (ValueError, OSError):
+            return None
+    else:
+        rel = posixpath.normpath(posixpath.join(cwd or ".", arg))
+    if rel == ".." or rel.startswith("../"):
+        return None
+    return rel
+
+
+def destructive_commands(commands: list[str], scope: list[str], root: Path) -> list[dict]:
+    """Commands that can destroy work in a shared working tree: git checkout / restore / reset /
+    stash / clean / rm / switch (banned for workers whatever their arguments), and deleting or
+    moving files outside the task's scope (rm, del, Remove-Item, mv...). Heuristic, from the
+    command text: `cd` inside the command is followed, paths outside the repo are ignored.
+    Returns [{command, reason, paths}], paths relative to the repo root ('.' = whole tree)."""
+    hits: list[dict] = []
+    for command in commands:
+        cwd = ""
+        for segment in _SEGMENTS.split(command):
+            words = [w.strip("\"'") for w in _TOKENS.findall(segment)]
+            while words and words[0] in ("&", "sudo", "command", "exec"):
+                words = words[1:]
+            if not words:
+                continue
+            head = words[0].replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe")
+            if head in ("cd", "set-location", "sl", "pushd", "chdir") and len(words) > 1:
+                cwd = _repo_path(root, cwd, words[-1]) or cwd
+                continue
+            if head == "git":
+                rest, git_cwd = words[1:], cwd
+                while len(rest) > 1 and rest[0] in ("-C", "-c"):
+                    if rest[0] == "-C":
+                        git_cwd = _repo_path(root, cwd, rest[1]) or cwd
+                    rest = rest[2:]
+                sub = rest[0] if rest else ""
+                if sub not in GIT_DESTRUCTIVE or (sub == "stash" and rest[1:2] in (["list"], ["show"])):
+                    continue
+                args = rest[rest.index("--") + 1:] if "--" in rest else [a for a in rest[1:] if not a.startswith("-")]
+                paths = [p for p in (_repo_path(root, git_cwd, a) for a in args) if p]
+                hits.append({"command": command, "reason": f"git {sub}", "paths": paths or ["."]})
+                continue
+            if head in DELETERS and scope:
+                args = [a for a in words[1:] if not a.startswith("-")]
+                if head in MOVERS and len(args) > 1:
+                    args = args[:-1]  # the destination
+                paths = [p for p in (_repo_path(root, cwd, a) for a in args) if p]
+                outside = [p for p in paths if p == "." or not in_scope(_literal_prefix(p) or ".", scope)]
+                if outside:
+                    verb = "moves" if head in MOVERS else "deletes"
+                    hits.append({"command": command, "reason": f"{verb} files outside the scope", "paths": outside})
+    return hits
 
 
 def set_flags(task: dict, kind: str, flags: list[dict]) -> bool:

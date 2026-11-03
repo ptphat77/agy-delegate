@@ -16,7 +16,7 @@ from . import drivers, install
 from .dispatch import Dispatcher, commands, dispatcher_state, fmt, kill_procs, slots, verify_commands
 from .project import KIT_DIR, Project, load
 from .store import (ACCEPTED, CHANGES_REQUESTED, CLAIMABLE, LOCKING, NEEDS_ANSWER, OPEN, PENDING, REVERTED,
-                    Store, check_damage, now, replace_sections, scope_pathspec, scope_paths, scopes_overlap,
+                    Store, check_damage, destructive_commands, now, replace_sections, scope_pathspec, scope_paths, scopes_overlap,
                     section_commands, set_flags)
 
 # A line declaring a function or class (Python, JS/TS): changing one changes a public API
@@ -39,6 +39,7 @@ setup:
   board init [project] [--lead claude|antigravity|codex|gemini ...] [--worker W] [--mode vendor|link]
   board doctor                      config, workers found, board dir ignored?
   board check-edit                  PreToolUse hook for a Claude Code lead: blocks edits in locked scopes
+  board check-command               PreToolUse hook for a Claude Code worker: blocks destructive commands
 """
 
 
@@ -466,6 +467,30 @@ def cmd_check_edit(project: Project, store: Store, _: argparse.Namespace) -> Non
         sys.exit(2)
 
 
+def cmd_check_command(project: Project, store: Store, _: argparse.Namespace) -> None:
+    """Claude Code PreToolUse hook for a worker's shell tool: exit 2 (block) on a destructive command
+    (git checkout/restore/reset/stash/clean/rm/switch, deleting or moving files outside the scope)."""
+    try:
+        params = json.load(sys.stdin).get("tool_input") or {}
+    except ValueError:
+        return
+    command = params.get("command")
+    task_id = os.environ.get("BOARD_TASK")
+    if not command or not task_id:
+        return
+    try:
+        scope = scope_paths(store.load(task_id)["spec"])
+    except SystemExit:
+        scope = []
+    hits = destructive_commands([command], scope, project.root)
+    if hits:
+        reasons = "; ".join(f"{h['reason']} ({', '.join(h['paths'])})" for h in hits)
+        print(f"Blocked by the task board: {reasons}. Other workers share this working tree, so never revert, "
+              "reset, stash, clean or delete files outside your Scope. If a file outside the Scope is in your "
+              "way (e.g. a failing test), leave it and say so under Notes in your report.", file=sys.stderr)
+        sys.exit(2)
+
+
 def cmd_requeue(project: Project, store: Store, args: argparse.Namespace) -> None:
     """Put a stuck or failed task back in the queue; it gets a fresh snapshot when claimed."""
     task = store.load(args.id)
@@ -601,6 +626,7 @@ def main() -> None:
     p.add_argument("answer")
     sub.add_parser("locked").add_argument("paths", nargs="*")
     sub.add_parser("check-edit")
+    sub.add_parser("check-command")
     p = sub.add_parser("wait")
     p.add_argument("--timeout", type=int, default=3600, help="seconds")
     sub.add_parser("archive").add_argument("name")
@@ -619,6 +645,13 @@ def main() -> None:
         except SystemExit:
             return  # a hook must never get in the way outside a board project
         cmd_check_edit(project, Store(project), args)
+        return
+    if args.cmd == "check-command":
+        try:
+            project = load()
+        except SystemExit:
+            return
+        cmd_check_command(project, Store(project), args)
         return
     if args.cmd in ("add", "dispatch", "accept", "reject", "answer", "revert", "requeue", "kill-cmd", "archive",
                     "restore"):

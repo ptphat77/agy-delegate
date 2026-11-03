@@ -25,6 +25,10 @@ DEFAULTS: dict = {
         "guard": [],               # broader commands run after Verify for every task (e.g. the full test suite)
         "guard_baseline": False,   # run the Guard once before the worker starts, so failures that already existed are told apart
         "parallel": 1,             # tasks run at once when their Scopes do not overlap (`dispatch --parallel`)
+        "block_destructive": True,  # claude workers: a hook blocks git checkout/reset/... and deletes outside the scope
+        # deleted files matching these are flagged (a Guard stays green when the failing test is gone)
+        "test_globs": ["*_test.*", "test_*", "*.test.*", "*.spec.*", "tests/**", "__tests__/**"],
+        "test_count_regex": "",    # e.g. "(\\d+) passed": tests counted in Guard output, compared with the baseline
     },
     "lead": {"agents": []},
     "workers": {},

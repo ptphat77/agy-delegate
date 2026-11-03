@@ -27,6 +27,15 @@ class RunState:
     usage: dict = field(default_factory=dict)
     error: str = ""
     tail: list[str] = field(default_factory=list)  # last plain-text lines, for drivers without events
+    commands: list[str] = field(default_factory=list)  # shell commands the agent ran, in order
+
+    def ran(self, params: dict | None) -> None:
+        """Record the shell command of a tool call, if it has one (checked for destructive commands)."""
+        command = (params or {}).get("command") or (params or {}).get("CommandLine")
+        if isinstance(command, list):
+            command = " ".join(map(str, command))
+        if isinstance(command, str) and command.strip() and (not self.commands or self.commands[-1] != command):
+            self.commands.append(command)
 
 
 def ints(data: dict | None) -> dict:
@@ -123,6 +132,8 @@ class Agy(Driver):
         if step.get("step_type") == "tool":
             st.tool_running = step.get("state") == "ACTIVE"
             params = (step.get("tool_info") or {}).get("parameters")
+            if st.tool_running:
+                st.ran(params)
             st.step = ("running " if st.tool_running else "done ") + short(step.get("tool_name") or "tool", params)
         elif step:
             st.tool_running, st.step = False, step.get("step_type") or "working"
@@ -145,6 +156,7 @@ class Claude(Driver):
             for block in (event.get("message") or {}).get("content") or []:
                 if block.get("type") == "tool_use":
                     st.tool_running, st.step = True, "running " + short(block.get("name") or "tool", block.get("input"))
+                    st.ran(block.get("input"))
                 elif block.get("type") == "text":
                     st.tool_running, st.step = False, "writing"
         elif kind == "user":
@@ -179,6 +191,7 @@ class Codex(Driver):
         item = event.get("item") or {}
         if kind == "item.started" and item.get("type") == "command_execution":
             st.tool_running, st.step = True, "running " + short("shell", {"command": item.get("command")})
+            st.ran({"command": item.get("command")})
         elif kind == "item.completed":
             if item.get("type") == "agent_message":
                 st.response = item.get("text") or ""
@@ -216,6 +229,7 @@ class Gemini(Driver):
         elif kind == "tool_use":
             st.response = ""
             st.tool_running, st.step = True, "running " + short(event.get("tool_name") or "tool", event.get("parameters"))
+            st.ran(event.get("parameters"))
         elif kind == "tool_result":
             st.tool_running, st.step = False, st.step.replace("running ", "done ", 1)
         elif kind == "result":

@@ -78,3 +78,16 @@ def test_model_alias():
     assert drivers.resolve_model(conf, None) == "sonnet"
     assert drivers.resolve_model(conf, "opus") == "opus"
     assert drivers.resolve_model({}, None) is None
+
+
+def test_drivers_record_shell_commands():
+    st = feed(drivers.make("claude", {"driver": "claude"}), [
+        {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash",
+                                                       "input": {"command": "git checkout -- x"}}]}},
+        {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read",
+                                                       "input": {"file_path": "a.py"}}]}},
+    ])
+    assert st.commands == ["git checkout -- x"]
+    active = {"step_update": {"step_type": "tool", "state": "ACTIVE", "tool_name": "run_command",
+                              "tool_info": {"parameters": {"CommandLine": "rm a.txt"}}}}
+    assert feed(drivers.make("agy", {"driver": "agy"}), [active, active]).commands == ["rm a.txt"]

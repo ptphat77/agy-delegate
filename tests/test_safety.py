@@ -131,3 +131,94 @@ def test_board_works_in_a_path_with_vietnamese_letters_and_spaces(tmp_path):
     assert "report ok" in board(root, "list").stdout
     board(root, "restore", "T001")
     assert (root / "thư_mục" / "a.txt").read_text(encoding="utf-8") == "một\n"
+
+
+# stream-json worker in Claude Code's format that runs a destructive command and records its argv.
+FAKE_CLAUDE_DESTRUCTIVE = """
+import json, re, sys
+brief = sys.stdin.buffer.read().decode("utf-8")
+task = re.search(r"# Task id: (T\\d+)", brief).group(1)
+open("argv.txt", "w").write(json.dumps(sys.argv))
+emit = lambda e: print(json.dumps(e), flush=True)
+emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash",
+                                                   "input": {"command": "git checkout -- src/"}}]}})
+emit({"type": "user", "message": {"content": [{"type": "tool_result", "content": "ok"}]}})
+open("mine.txt", "w").write("x\\n")
+emit({"type": "result", "subtype": "success", "usage": {"input_tokens": 1, "output_tokens": 1},
+      "result": f"WORKER REPORT {task}\\nFiles: mine.txt\\nVerify: none\\nok\\nBehaviour changes: none\\nNotes: none"})
+"""
+
+
+def check_command(root, command, task_id="T001"):
+    import json as _json, os as _os, subprocess as _sp, sys as _sys
+    return _sp.run([_sys.executable, ".delegate/kit/board.py", "check-command"], cwd=root, text=True,
+                   capture_output=True, input=_json.dumps({"tool_input": {"command": command}}),
+                   env={**_os.environ, "BOARD_WORKER": "1", "BOARD_TASK": task_id}, check=False)
+
+
+def test_destructive_command_is_flagged_and_claude_workers_get_the_blocking_hook(edit_project):
+    import json as _json
+    root = edit_project
+    (root / "fake_cd.py").write_text(FAKE_CLAUDE_DESTRUCTIVE)
+    config = root / ".delegate" / "config.toml"
+    config.write_text(config.read_text() + textwrap.dedent(f"""
+        [workers.cd]
+        driver = "claude"
+        command = ["{PY}", "fake_cd.py"]
+        model_args = []
+        """))
+    (root / ".gitignore").write_text((root / ".gitignore").read_text() + "fake_cd.py\nargv.txt\n")
+    board(root, "add", str(edit_spec(root, "a", ["src/a.txt"], ["WRITE: src/a.txt one"])))
+    board(root, "dispatch")
+    board(root, "add", str(edit_spec(root, "b", ["mine.txt"], [])), "--worker", "cd")
+    board(root, "dispatch")
+    [hit] = flags(root, "T002", "destructive")
+    assert hit["severity"] == "danger" and "git checkout -- src/" in hit["message"] and hit["affects"] == ["T001"]
+    assert "DANGER:destructive" in board(root, "list").stdout
+    assert (root / ".plan" / "board" / "T002-r1-a1.commands.log").read_text().strip() == "git checkout -- src/"
+
+    argv = _json.loads((root / "argv.txt").read_text())
+    settings = _json.loads(open(argv[argv.index("--settings") + 1], encoding="utf-8").read())
+    hook = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+    assert hook.endswith('board.py" check-command')
+
+    blocked = check_command(root, "git reset --hard", "T002")
+    assert blocked.returncode == 2 and "git reset" in blocked.stderr
+    assert check_command(root, "rm src/a.txt", "T002").returncode == 2  # T002's scope is mine.txt
+    assert check_command(root, "rm mine.txt; go test ./...", "T002").returncode == 0
+    assert check_command(root, "git status", "T002").returncode == 0
+
+
+def test_deleting_files_and_tests_outside_the_scope_is_danger(edit_project):
+    import subprocess as _sp
+    root = edit_project
+    (root / "pkg").mkdir()
+    (root / "pkg" / "api_test.go").write_text("package pkg\n")
+    (root / "pkg" / "api.go").write_text("package pkg\n")
+    _sp.run(["git", "add", "-A"], cwd=root, check=True)
+    _sp.run(["git", "commit", "-qm", "pkg"], cwd=root, check=True)
+    board(root, "add", str(edit_spec(root, "a", ["a.txt"], ["WRITE: a.txt one", "DELETE: pkg/api_test.go",
+                                                            "DELETE: pkg/api.go"])))
+    board(root, "dispatch")
+    by_kind = {f["kind"]: f for f in flags(root, "T001")}
+    assert by_kind["deleted"]["severity"] == "danger"
+    assert by_kind["deleted"]["files"] == ["pkg/api.go", "pkg/api_test.go"]
+    assert by_kind["tests"]["severity"] == "danger" and by_kind["tests"]["files"] == ["pkg/api_test.go"]
+    shown = board(root, "show", "T001").stdout
+    assert "DANGER (deleted): deleted outside its scope" in shown
+
+
+def test_fewer_tests_than_the_baseline_is_flagged(edit_project):
+    from test_e2e import CALL
+    root = edit_project
+    config = root / ".delegate" / "config.toml"
+    config.write_text(config.read_text().replace("guard_baseline = false", "guard_baseline = true", 1)
+                      .replace("[board]", '[board]\ntest_count_regex = "(\\\\d+) passed"', 1))
+    guard = (f"## Guard\n```\n{CALL}\"{PY}\" -c \"import pathlib; "
+             "print(('1' if pathlib.Path('a.txt').exists() else '3') + ' passed')\"\n```\n\n")
+    board(root, "add", str(edit_spec(root, "a", ["a.txt"], ["WRITE: a.txt one"], extra=guard)))
+    board(root, "dispatch")
+    t = task(root, "T001")
+    assert t["guard_baseline"]["commands"][0]["test_count"] == 3 and t["guard"]["commands"][0]["test_count"] == 1
+    [count] = flags(root, "T001", "test_count")
+    assert "3 -> 1" in count["message"]
