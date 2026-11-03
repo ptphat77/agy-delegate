@@ -18,6 +18,7 @@ tasks whose `## Scope` paths do not overlap; a task without parseable scope runs
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import json
 import os
 import re
@@ -187,6 +188,40 @@ def run_commands(project: Project, log_path: Path, lines: list[str], timeout_min
     return {"passed": all(r["exit"] == 0 for r in results), "at": now(), "commands": results}
 
 
+# ---------------------------------------------------------------- final guard
+
+FINAL_GUARD_FILE = "_final_guard.json"
+
+
+def final_guard_commands(project: Project) -> list[str]:
+    """`board.final_guard`, or `board.guard` when it is not set."""
+    configured = project.board.get("final_guard")
+    return list(configured if configured is not None else project.board.get("guard") or [])
+
+
+def run_final_guard(project: Project, store: Store, lock=None) -> dict | None:
+    """Run the final guard once on the current tree (all tasks' work together), save the result
+    in `<board>/_final_guard.json` and re-check every finished task for damage. None when no
+    final guard is configured."""
+    lines = final_guard_commands(project)
+    if not lines:
+        return None
+    tree = store.snapshot()
+    with lock or contextlib.nullcontext():
+        result = run_commands(project, store.dir / "final-guard.log", lines)
+    result.update(tree=tree, tasks=[t["id"] for t in store.all()])
+    store.write_json(store.dir / FINAL_GUARD_FILE, result)
+    check_damage(store, tree)
+    return result
+
+
+def final_guard_state(store: Store) -> dict | None:
+    try:
+        return read_json(store.dir / FINAL_GUARD_FILE)
+    except (OSError, ValueError):
+        return None
+
+
 # ---------------------------------------------------------------- one task
 
 class Dispatcher:
@@ -200,6 +235,7 @@ class Dispatcher:
         self._guard_lock = threading.Lock()     # Guard commands are broad: never two at once
         self._damage_lock = threading.Lock()    # one cross-task damage check at a time
         self.exhausted: set[str] = set()        # quota keys ("worker (model m)") out of quota this run
+        self.since_final = 0                    # tasks finished since the last final guard
 
     # -- heartbeat
 
@@ -502,7 +538,9 @@ class Dispatcher:
         enabled = self.project.board["verify"]
         lines = verify_commands(task["spec"]) if enabled else []
         if lines:
-            task["verify"] = self.run_commands(task, lines, "Verify")
+            serial = self._guard_lock if self.project.board.get("verify_serial") else contextlib.nullcontext()
+            with serial:
+                task["verify"] = self.run_commands(task, lines, "Verify")
         else:
             task.pop("verify", None)
         guard = guard_commands(task["spec"], self.project.board.get("guard")) if enabled else []
@@ -517,6 +555,19 @@ class Dispatcher:
                                                     f"{before} -> {after}")]
                   if before is not None and after is not None and after < before else [])
         self.store.save(task)
+
+    def final_guard(self) -> None:
+        """The board just emptied: run the final guard on everything the tasks produced."""
+        self.since_final = 0
+        if not final_guard_commands(self.project):
+            return
+        self.beat("final", {"task": "final guard", "worker": "board", "attempt": 1, "started": time.time(),
+                            "last_activity": time.time(), "step": "running Final guard"})
+        try:
+            result = run_final_guard(self.project, self.store, self._guard_lock)
+        finally:
+            self.beat("final", None)
+        print(f"{now()} final guard: {'ok' if result['passed'] else 'FAIL'}", flush=True)
 
     # -- loop
 
@@ -545,6 +596,7 @@ class Dispatcher:
                     for task_id, (future, _) in list(running.items()):
                         if future.done():
                             del running[task_id]
+                            self.since_final += 1
                             key, outcome = future.result()
                             if outcome == "quota":
                                 t = self.store.load(task_id)
@@ -562,6 +614,8 @@ class Dispatcher:
                         concurrent.futures.wait([f for f, _ in running.values()], timeout=POLL_S,
                                                 return_when=concurrent.futures.FIRST_COMPLETED)
                         continue
+                    if self.since_final and not any(t["status"] in OPEN for t in self.store.all()):
+                        self.final_guard()
                     if not watch:
                         break
                     self.beat()

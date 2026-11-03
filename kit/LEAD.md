@@ -28,6 +28,7 @@ Project-specific rules live next to this kit:
 | `board locked [<path> …]` | Scopes of `in_progress` / `needs_answer` tasks; with paths, exit 1 if one is inside such a scope |
 | `board revert <id> [--all]` | Undo the worker's changes in its scope (`--all`: every change made while it ran) |
 | `board requeue <id> [--worker W] [--model M]` | Put a stuck / `worker_failed` / out-of-quota task back, optionally to another worker or model |
+| `board final-guard` | Run `board.final_guard` (default `board.guard`) once on the whole tree; the dispatcher also does it by itself when the board empties, and `list` shows the result |
 | `board archive <name>` | Move the finished board to `<plan_dir>/<name>/board` |
 
 Workers edit the **main working tree** in place (several at once with `--parallel`, only when their
@@ -115,6 +116,6 @@ the design, the assignment table (`# | task | owner | worker/model | scope | sta
 6. Good → `board accept`. Not good → write short, concrete feedback to `<plan_dir>/<feature>/task-<n>-fix-<k>.md` and `board reject`. After reviewing everything, if anything was rejected, start `dispatch` again (Step 2.4) and go back to Step 3. At most 2 fix rounds per task; after that fix it yourself, or `board revert` if the approach is wrong from the root. A small fix (a few lines) is cheaper to make yourself than another worker round: do it, accept, and note it in `plan.md`.
 
 ## Step 5: Wrap up
-1. Run the full verification from `lead-policy.md` (the parts that apply).
+1. Check the `final guard:` line of `board list`. The dispatcher runs `board.final_guard` on the final tree when the board empties. If your own edits or fixes came after that run, or the line is missing, run `board final-guard`. A FAIL with every task's own Guard green means the tasks broke each other or something outside their scopes: find the cause before reporting done. Also make sure no task shows a `damaged` flag. Then run whatever else `lead-policy.md` lists for final verification that the final guard does not cover.
 2. Mark every row of `plan.md` done (or why not). Short report: which task was done by whom, fix rounds, tokens per task (`board list`), verification results, what you had to fix in workers' code.
 3. Do not commit unless the user asks. `board archive <feature>` to keep the workers' reports and start the next feature on an empty board (`board add` warns when the board still holds another feature's finished tasks).

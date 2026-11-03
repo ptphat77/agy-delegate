@@ -1,5 +1,6 @@
 """Shared working tree safety: tasks that damage other tasks' files, restore."""
 
+import json
 import textwrap
 
 import pytest
@@ -222,3 +223,46 @@ def test_fewer_tests_than_the_baseline_is_flagged(edit_project):
     assert t["guard_baseline"]["commands"][0]["test_count"] == 3 and t["guard"]["commands"][0]["test_count"] == 1
     [count] = flags(root, "T001", "test_count")
     assert "3 -> 1" in count["message"]
+
+
+def test_final_guard_runs_once_the_board_is_empty(edit_project):
+    root = edit_project
+    config = root / ".delegate" / "config.toml"
+    config.write_text(config.read_text().replace("[board]", '[board]\nfinal_guard = ["git --version"]', 1))
+    board(root, "add", str(edit_spec(root, "a", ["a.txt"], ["WRITE: a.txt one"])))
+    board(root, "add", str(edit_spec(root, "b", ["b.txt"], ["WRITE: b.txt two"])))
+    out = board(root, "dispatch", "--parallel", "2").stdout
+    assert sum(line.endswith("final guard: ok") for line in out.splitlines()) == 1  # ran once
+    final = json.loads((root / ".plan" / "board" / "_final_guard.json").read_text(encoding="utf-8"))
+    assert final["passed"] and final["tasks"] == ["T001", "T002"]
+    assert "final guard: ok at" in board(root, "list").stdout
+
+    config.write_text(config.read_text().replace('final_guard = ["git --version"]',
+                                                 'final_guard = ["git no-such-command"]', 1))
+    failed = board(root, "final-guard", check=False)
+    assert failed.returncode == 1 and "FAILED" in failed.stdout
+    assert "final guard: FAIL (git no-such-command)" in board(root, "list").stdout
+
+
+def test_no_final_guard_configured(edit_project):
+    root = edit_project
+    board(root, "add", str(edit_spec(root, "a", ["a.txt"], ["WRITE: a.txt one"])))
+    assert "final guard" not in board(root, "dispatch").stdout
+    assert "No final guard configured" in board(root, "final-guard", check=False).stderr
+
+
+def test_verify_serial_never_overlaps_verify_runs(edit_project):
+    from test_e2e import CALL
+    root = edit_project
+    config = root / ".delegate" / "config.toml"
+    config.write_text(config.read_text().replace("[board]", "[board]\nverify_serial = true", 1))
+    for name in ("a", "b"):
+        verify = (f"{CALL}\"{PY}\" -c \"import time; s=time.time(); time.sleep(1.5); "
+                  f"open('.plan/v_{name}','w').write(str(s)+' '+str(time.time()))\"")
+        spec = edit_spec(root, name, [f"{name}.txt"], [f"WRITE: {name}.txt x"])
+        spec.write_text(spec.read_text(encoding="utf-8").replace("## Verify\nnone\n", f"## Verify\n```\n{verify}\n```\n"),
+                        encoding="utf-8")
+        board(root, "add", str(spec))
+    board(root, "dispatch", "--parallel", "2")
+    (a0, a1), (b0, b1) = (map(float, (root / ".plan" / f"v_{n}").read_text().split()) for n in "ab")
+    assert a1 <= b0 or b1 <= a0, "Verify runs overlapped despite verify_serial"

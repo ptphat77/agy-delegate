@@ -23,6 +23,8 @@
 - <e.g. a spec touching `backend/` gets `## Guard` with `cd backend; uv run pytest -q`>
 
 ## Final verification (Step 5)
+<!-- Put the commands the board can run in `board.final_guard` (config.toml): the dispatcher runs them
+     when the board empties and `board list` shows the result. List here only what it cannot run. -->
 ```
 <full check commands, e.g. lint + type check + test suite>
 ```

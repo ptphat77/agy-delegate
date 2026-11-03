@@ -13,7 +13,8 @@ import time
 from pathlib import Path
 
 from . import drivers, install
-from .dispatch import Dispatcher, commands, dispatcher_state, fmt, kill_procs, slots, verify_commands
+from .dispatch import (Dispatcher, commands, dispatcher_state, final_guard_state, fmt, kill_procs, run_final_guard,
+                       slots, verify_commands)
 from .project import KIT_DIR, Project, load
 from .store import (ACCEPTED, CHANGES_REQUESTED, CLAIMABLE, LOCKING, NEEDS_ANSWER, OPEN, PENDING, REVERTED,
                     Store, check_damage, destructive_commands, now, replace_sections, scope_pathspec, scope_paths, scopes_overlap,
@@ -33,6 +34,7 @@ lead:
   board answer <id> <answer.md>     answer a worker's question (needs_answer); the task runs again
                                     (a `## Scope` / `## Verify` section in answer or feedback replaces the spec's)
   board locked [<path> ...]         scopes of running tasks; exit 1 if a path is in one
+  board final-guard                 run board.final_guard (default board.guard) on the whole tree now
   board status | inspect | kill-cmd [<id>]
   board archive <name>              move the board to <plan_dir>/<name>/board when a feature is done
 setup:
@@ -243,6 +245,36 @@ def cmd_list(project: Project, store: Store, _: argparse.Namespace) -> None:
         flags = flag_summary(task_flags(t))
         print(f"{t['id']}  {t['status']:<18} {worker:<8} round {len(t['feedback']) + 1}  {tokens:>9,} tok  "
               f"{verify:<11}  {guard:<25}  {report:<9}  {flags + '  ' if flags else ''}{t['title']}")
+    if line := final_guard_line(store):
+        print(line)
+
+
+def final_guard_line(store: Store) -> str:
+    """Summary of the last final guard run, for `list` and `handoff` ('' if none ran)."""
+    final = final_guard_state(store)
+    if not final:
+        return ""
+    failed = [c["command"] for c in final["commands"] if c["exit"] != 0]
+    done = f"{final['tasks'][0]}..{final['tasks'][-1]}" if final.get("tasks") else "no task"
+    verdict = "ok" if final["passed"] else f"FAIL ({'; '.join(failed)})"
+    return f"final guard: {verdict} at {final['at']} (tree after {done}; log final-guard.log)"
+
+
+def cmd_final_guard(project: Project, store: Store, _: argparse.Namespace) -> None:
+    """Run `board.final_guard` (default `board.guard`) once on the current tree."""
+    if any(s.get("worker_pid") for s in slots(dispatcher_state(store))):
+        print("warning: workers are still running; the result covers their unfinished work too", file=sys.stderr)
+    result = run_final_guard(project, store)
+    if result is None:
+        raise SystemExit("No final guard configured: set board.final_guard (or board.guard) in .delegate/config.toml")
+    print(f"=== Final guard at {result['at']}: {'PASSED' if result['passed'] else 'FAILED'}")
+    for r in result["commands"]:
+        print(f"$ {r['command']}  (exit {r['exit']})\n{r['output']}")
+    for t in store.all():
+        if any(f["kind"] == "damaged" for f in t.get("flags", [])):
+            print(f"DANGER: {t['id']} has files changed after it finished (board show {t['id']})")
+    if not result["passed"]:
+        sys.exit(1)
 
 
 def task_flags(task: dict) -> list[dict]:
@@ -600,7 +632,7 @@ def main() -> None:
                    help="tasks run at once when their scopes do not overlap (default: board.parallel)")
     p.add_argument("--task-timeout", type=int, help="minutes before a worker is killed")
     p.add_argument("--idle-timeout", type=float, help="default minutes without output before a command counts as hung")
-    for name in ("status", "inspect", "list", "doctor"):
+    for name in ("status", "inspect", "list", "doctor", "final-guard"):
         sub.add_parser(name)
     sub.add_parser("kill-cmd").add_argument("id", nargs="?", help="task whose command to kill (needed when several run)")
     sub.add_parser("show").add_argument("id")
@@ -654,11 +686,12 @@ def main() -> None:
         cmd_check_command(project, Store(project), args)
         return
     if args.cmd in ("add", "dispatch", "accept", "reject", "answer", "revert", "requeue", "kill-cmd", "archive",
-                    "restore"):
+                    "restore", "final-guard"):
         lead_only(args.cmd)
     project = load()
     store = Store(project)
     {"add": cmd_add, "dispatch": cmd_dispatch, "status": cmd_status, "inspect": cmd_inspect,
      "kill-cmd": cmd_kill_cmd, "list": cmd_list, "show": cmd_show, "accept": cmd_accept, "restore": cmd_restore,
+     "final-guard": cmd_final_guard,
      "reject": cmd_reject, "answer": cmd_answer, "locked": cmd_locked, "revert": cmd_revert, "requeue": cmd_requeue, "wait": cmd_wait,
      "archive": cmd_archive, "doctor": cmd_doctor}[args.cmd](project, store, args)
