@@ -522,7 +522,7 @@ def cmd_show(project: Project, store: Store, args: argparse.Namespace) -> None:
                       "(baseline), so the failure is not necessarily the task's:\n  "
                       + "\n  ".join(v["preexisting"]))
     if (deps := smoke_after(task["spec"])) is not None and not task.get("smoke"):
-        print(f"\n=== Smoke: the board runs it once {', '.join([*deps, task['id']])} are accepted")
+        print(f"\n=== Smoke: the board runs it once {', '.join(dict.fromkeys([*deps, task['id']]))} are accepted")
     if checklist := review_checklist(task["spec"]):
         print(f"\n=== Review checklist (check each, then `board accept {task['id']} --checked`)\n{checklist}")
     if not task.get("result_tree"):
@@ -580,7 +580,7 @@ def run_smokes(project: Project, store: Store, only: str | None = None) -> None:
         deps = smoke_after(t["spec"])
         if deps is None or (only and t["id"] != only.upper()):
             continue
-        need = [*deps, t["id"]]
+        need = list(dict.fromkeys([*deps, t["id"]]))
         if not only and (t.get("smoke") or not all(status.get(d) == ACCEPTED for d in need)):
             continue
         lines = section_commands(t["spec"], "Smoke")
