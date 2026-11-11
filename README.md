@@ -25,6 +25,17 @@ Sau khi cài, kiểm tra bằng `uv run -q --script board.py doctor` (liệt kê
 
 ## Cài vào một project
 
+`init` hỗ trợ **hai kiểu cấu trúc thư mục** cho phần "lead" (skill / workflow mà agent gọi bằng `/delegate`). Chọn bằng `--layout`; mặc định `auto` tự nhận ra.
+
+| Layout | Khi nào dùng | Nhận ra bằng | Kết quả |
+|---|---|---|---|
+| `native` | Project **chưa** có thư mục rule/skill dùng chung. Mỗi agent có một bản riêng | không có `.agents/rules/router.md` | Mỗi lead một file đầy đủ (xem bảng "Ai làm lead") |
+| `shared` | Project dùng **một nguồn chung** `.agents/` cho mọi agent (ví dụ cài bằng agent-kit): rule ở `.agents/rules/`, skill ở `.agents/skills/` | có `.agents/rules/router.md` | **Một** skill đầy đủ ở `.agents/skills/delegate/SKILL.md`; các agent chỉ có file mỏng trỏ tới nó; thêm một dòng vào bảng Skill của `router.md` |
+
+Ép một kiểu: `--layout native` hoặc `--layout shared`. Layout `shared` chỉ áp dụng cho lead `claude` và `antigravity`; `codex` và `gemini` vẫn theo kiểu `native` (block `AGENTS.md`, `.gemini/commands/delegate.toml`).
+
+### Kiểu A: `native` (mỗi agent một bản riêng)
+
 ```powershell
 # vendor (mặc định): chép kit vào <project>/.delegate/kit, commit cùng project
 uv run -q --script E:/Workspace/agy-delegate/board.py init E:/path/to/project --lead claude --worker agy
@@ -33,21 +44,44 @@ uv run -q --script E:/Workspace/agy-delegate/board.py init E:/path/to/project --
 uv run -q --script E:/Workspace/agy-delegate/board.py init E:/path/to/project --lead antigravity --mode link
 ```
 
-`--lead` lặp lại được (`--lead claude --lead antigravity`). Lệnh `init` sinh ra:
+Tạo `.claude/skills/delegate/SKILL.md` (Claude), `.agents/workflows/delegate.md` + `worker.md` (Antigravity)... mỗi file chứa trọn quy trình. Sửa quy trình ⇒ chạy lại `init`.
+
+### Kiểu B: `shared` (một nguồn chung trong `.agents/`)
+
+Điều kiện: project đã có `.agents/rules/router.md` với bảng Skill (các dòng chứa `.agents/skills/<tên>/SKILL.md`).
+
+```powershell
+uv run -q --script E:/Workspace/agy-delegate/board.py init E:/path/to/project --lead claude --lead antigravity --worker agy
+# thêm --layout shared nếu muốn chắc chắn, không dựa vào tự nhận
+```
+
+| File | Nội dung |
+|---|---|
+| `.agents/skills/delegate/SKILL.md` | **Bản thật duy nhất**: quy trình + hai mục riêng "If you are Claude Code" / "If you are Antigravity" |
+| `.claude/skills/delegate/SKILL.md` | File mỏng cho Claude Code (có `$ARGUMENTS`), chỉ trỏ tới bản thật. Cần để `/delegate` hiện trong menu slash |
+| `.agents/workflows/delegate.md` | File mỏng cho Antigravity, chỉ trỏ tới bản thật |
+| `.agents/workflows/worker.md` | Lệnh `/worker` khởi động dispatcher (chỉ Antigravity) |
+| `.agents/rules/router.md` | Thêm một dòng "giao việc cho worker, chia việc, delegate" vào bảng Skill (không thêm lần hai) |
+
+Chỉ cần sửa quy trình ở **một** chỗ (`.agents/skills/delegate/SKILL.md`) nhưng lưu ý: chạy lại `init` sẽ sinh lại cả file này từ template của kit, nên chỉnh sửa tay sẽ mất; đưa luật riêng của project vào `.delegate/lead-policy.md`. Nếu project dùng agent-kit, xem thêm `INSTALL.md` Bước 8 của agent-kit (điền policy, guard, rồi `verify`).
+
+### Chung cho cả hai kiểu
+
+`--lead` lặp lại được. Lệnh `init` sinh ra:
 
 | File | Thuộc về | Ghi chú |
 |---|---|---|
-| `.delegate/config.toml` | project | worker, model alias, timeout. Chỉ tạo khi chưa có |
+| `.delegate/config.toml` | project | worker, model alias, timeout, guard. Chỉ tạo khi chưa có |
 | `.delegate/worker-rules.md` | project | luật riêng, chèn vào brief của mọi worker |
 | `.delegate/lead-policy.md` | project | doc cần đọc, việc lead giữ lại, lệnh kiểm chứng cuối |
 | `.delegate/kit/` | sinh ra | bản copy của repo này (chế độ vendor) |
-| entry point của lead | sinh ra | xem bảng dưới. Không ghi đè file do người viết tay (trừ khi dùng `--force`) |
+| entry point của lead | sinh ra | theo layout ở trên. Không ghi đè file do người viết tay (trừ khi dùng `--force`) |
 | `.gitignore` | | thêm `/.plan/` nếu chưa ignore |
 | `.claude/settings.json` | project | chỉ với `--lead claude`: thêm hook `check-edit`, giữ nguyên phần còn lại |
 
-Cập nhật kit: chạy lại `init` từ repo này. File của project được giữ nguyên, còn kit và các entry point thì sinh lại.
+Sau `init`: điền `.delegate/worker-rules.md`, `.delegate/lead-policy.md`, đặt `board.guard` trong `config.toml`, rồi `board doctor`. Cập nhật kit: chạy lại `init` từ repo này; file của project được giữ nguyên, kit và entry point sinh lại. Với Claude Code trong cửa sổ VS Code nhiều thư mục, nạp lại cửa sổ (`Developer: Reload Window`) để skill mới hiện trong menu `/`.
 
-## Ai làm lead
+## Ai làm lead (layout `native`)
 
 | `--lead` | Entry point sinh ra | Cách gọi |
 |---|---|---|
@@ -57,7 +91,7 @@ Cập nhật kit: chạy lại `init` từ repo này. File của project đượ
 | `gemini` | `.gemini/commands/delegate.toml` | `/delegate <yêu cầu>` |
 | agent khác | không cần file | bảo agent: "đọc `.delegate/kit/kit/LEAD.md` và `.delegate/lead-policy.md`, làm lead" |
 
-Mọi entry point đều chỉ là một lớp mỏng, trỏ tới cùng một playbook trung lập là [`kit/LEAD.md`](kit/LEAD.md). Mỗi entry point chỉ bổ sung phần riêng của agent đó: plan mode, cách chạy dispatcher nền và cách chờ (`board wait` trả exit 0 khi xong, 2 khi hết thời gian chờ, 3 khi không có dispatcher nào đang chạy).
+Ở layout `shared`, `claude` và `antigravity` dùng file mỏng trỏ tới `.agents/skills/delegate/SKILL.md` (bảng trên chỉ khác ở chỗ quy trình nằm một nơi). Mọi entry point đều chỉ là lớp mỏng quanh cùng một playbook trung lập là [`kit/LEAD.md`](kit/LEAD.md); phần riêng của từng agent: plan mode, cách chạy dispatcher nền và cách chờ (`board wait` trả exit 0 khi xong, 2 khi hết thời gian chờ, 3 khi không có dispatcher nào đang chạy).
 
 ## Worker
 

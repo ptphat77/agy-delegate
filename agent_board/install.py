@@ -31,6 +31,17 @@ LEADS: dict[str, list[tuple[str, str, str]]] = {
     "codex": [("AGENTS.md", "leads/agents-md.md", "block")],
     "gemini": [(".gemini/commands/delegate.toml", "leads/gemini-delegate.toml", "file")],
 }
+# Projects that keep one shared skill under `.agents/skills/` (agent-kit layout): the full text lives there
+# once; Claude Code gets a thin skill and Antigravity a thin workflow that point to it.
+SHARED_SKILL = (".agents/skills/delegate/SKILL.md", "leads/shared-skill.md")
+SHARED_THIN: dict[str, list[tuple[str, str]]] = {
+    "claude": [(".claude/skills/delegate/SKILL.md", "leads/thin-claude-skill.md")],
+    "antigravity": [(".agents/workflows/delegate.md", "leads/thin-workflow.md"),
+                    (".agents/workflows/worker.md", "leads/antigravity-worker.md")],
+}
+SHARED_LEADS = tuple(SHARED_THIN)
+ROUTER = ".agents/rules/router.md"
+ROUTER_ROW = "| giao việc cho worker, chia việc, delegate | `.agents/skills/delegate/SKILL.md` |"
 EDIT_TOOLS = "Edit|Write|MultiEdit|NotebookEdit"
 COPY_IGNORE = shutil.ignore_patterns("__pycache__", ".git", ".venv", "tests", ".pytest_cache", "*.pyc")
 
@@ -43,6 +54,9 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
     p.add_argument("--worker", default="agy", help="default worker for new tasks (default: agy)")
     p.add_argument("--mode", choices=("vendor", "link"), default="vendor",
                    help="vendor: copy the kit into .delegate/kit (commit it); link: use this checkout in place")
+    p.add_argument("--layout", choices=("auto", "native", "shared"), default="auto",
+                   help="native: one full skill per agent; shared: one `.agents/skills/delegate/SKILL.md` plus thin "
+                        "pointers (auto: shared when the project has .agents/rules/router.md)")
     p.add_argument("--force", action="store_true", help="overwrite lead files that init did not generate")
 
 
@@ -110,6 +124,23 @@ def ensure_ignored(root: Path, rel: str) -> str:
     return "added to .gitignore"
 
 
+def ensure_router_row(root: Path) -> str:
+    """Add the delegate row to the Skill table of `.agents/rules/router.md` (agent-kit layout)."""
+    path = root / ROUTER
+    if not path.is_file():
+        return "skipped (no router.md)"
+    text = path.read_text(encoding="utf-8-sig")
+    if SHARED_SKILL[0] in text:
+        return "kept"
+    lines = text.splitlines()
+    rows = [i for i, line in enumerate(lines) if line.startswith("|") and ".agents/skills/" in line]
+    if not rows:
+        return "skipped (no Skill table; add a row for .agents/skills/delegate/SKILL.md by hand)"
+    lines.insert(rows[-1] + 1, ROUTER_ROW)
+    path.write_text(chr(10).join(lines) + chr(10), encoding="utf-8")
+    return "row added"
+
+
 def run(args: argparse.Namespace) -> None:
     root = find_root(Path(args.project).resolve() if args.project else None)
     leads = args.lead or ["claude"]
@@ -153,7 +184,20 @@ def run(args: argparse.Namespace) -> None:
     for rel in dict.fromkeys([board.get("plan_dir", ".plan"), board.get("dir", ".plan/board")]):
         report.append((rel + "/", ensure_ignored(root, rel)))
 
+    layout = args.layout
+    if layout == "auto":
+        layout = "shared" if (root / ROUTER).is_file() else "native"
+    shared = [lead for lead in leads if layout == "shared" and lead in SHARED_LEADS]
+    if shared:
+        rel, template = SHARED_SKILL
+        report.append((rel, write_generated(root / rel, render(template, values), args.force)))
+        for lead in shared:
+            for rel, template in SHARED_THIN[lead]:
+                report.append((rel, write_generated(root / rel, render(template, values), args.force)))
+        report.append((ROUTER, ensure_router_row(root)))
     for lead in leads:
+        if lead in shared:
+            continue
         for rel, template, how in LEADS[lead]:
             text = render(template, values)
             path = root / rel
