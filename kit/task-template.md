@@ -48,7 +48,7 @@ Commands that exercise the real external system on a tiny input (they may need n
 ```
 
 ## Review (optional, for the lead)
-What the lead must check by hand before accepting (`board show` prints it; `board accept <id> --checked` is required while it is here):
+What the lead must check by hand before accepting (`board show` prints it as numbered items; every item must be resolved at `accept`: `--checked` when the lead verified it, `--deferred N` when only a human can, e.g. a visual or real-device check). One `- [ ]` line per item:
 - [ ] <e.g. "the error mapping keeps 404 for a missing device">
 
 ## Done when

@@ -145,3 +145,93 @@ def test_destructive_commands(tmp_path):
     assert hits("rm -rf /tmp/build $env:TEMP/x") == []  # outside the repo / unknown
     assert hits("cd backend; go test ./... && rm api/user_test.go") == []
     assert destructive_commands(["rm other.txt"], [], tmp_path) == []  # no scope: cannot judge deletes
+
+
+def test_split_segments_respects_quotes():
+    from agent_board.store import split_segments
+
+    assert split_segments('a && b; c | d') == ["a", "b", "c", "d"]
+    assert split_segments('Select-String -Pattern "stairs|move" -Context 3') == [
+        'Select-String -Pattern "stairs|move" -Context 3']
+    assert split_segments("echo 'a;b' && echo \"c||d\"") == ["echo 'a;b'", 'echo "c||d"']
+    # an unbalanced quote falls back to the naive split: nothing can hide after it
+    assert "rm x" in split_segments("echo it's; rm x")
+
+
+def test_quoted_separators_do_not_look_like_destructive_commands(tmp_path):
+    scope = ["src/a.py"]
+    cmd = 'Get-Content -Path "dist/x.json" | Select-String -Pattern "stairs|move" -Context 3'
+    assert destructive_commands([cmd], scope, tmp_path) == []
+    assert destructive_commands(['grep "a;rm b" file.txt'], scope, tmp_path) == []
+    # a real destructive command after a pipe is still caught
+    assert destructive_commands(['echo "x|y" | rm other.txt'], scope, tmp_path)[0]["paths"] == ["other.txt"]
+
+
+def test_destructive_commands_hidden_in_wrappers_and_substitutions_are_found(tmp_path):
+    scope = ["src/a.py"]
+    hit = lambda cmd: [h["reason"] for h in destructive_commands([cmd], scope, tmp_path)]
+    assert hit("bash -lc 'cd sub && git reset --hard'") == ["git reset"]
+    assert hit('sh -c "rm -rf ../x; rm -rf other/"') == ["deletes files outside the scope"]
+    assert hit('echo "$(cd x; git reset --hard)"') == ["git reset"]
+    assert hit("zsh -c 'echo ok; git clean -fd'") == ["git clean"]
+    assert hit('powershell -NoProfile -Command "Set-Location sub; git checkout -- ."') == ["git checkout"]
+    assert hit("pwsh -c 'Remove-Item -Recurse other'") == ["deletes files outside the scope"]
+    assert hit("cmd /c git stash") == ["git stash"]
+    assert hit("eval 'git restore .'") == ["git restore"]
+    assert hit("bash -c \"bash -c 'git reset --hard'\"") == ["git reset"]  # wrappers nest
+    assert hit("echo `git reset --hard`") == ["git reset"]  # bash backtick substitution
+
+
+def test_escaped_quotes_do_not_hide_a_destructive_command(tmp_path):
+    scope = ["src/a.py"]
+    hit = lambda cmd: [h["reason"] for h in destructive_commands([cmd], scope, tmp_path)]
+    assert hit('echo "x\\"" ; git reset --hard ; echo "\\""') == ["git reset"]  # bash: \" is a literal quote
+    assert hit('Write-Output "a`""; git reset --hard; Write-Output "b`""') == ["git reset"]  # PowerShell
+    assert hit('echo "dir\\" ; git reset --hard ; echo "x"') == ["git reset"]  # a Windows path ending in a backslash
+
+
+def test_harmless_wrapped_and_quoted_commands_stay_unflagged(tmp_path):
+    scope = ["src/a.py"]
+    hit = lambda cmd: destructive_commands([cmd], scope, tmp_path)
+    assert hit("bash -lc 'grep -rn move src | head'") == []
+    assert hit('echo "$(date)" && ls') == []
+    assert hit("sh -c 'git status && git diff'") == []
+    assert hit("bash -c 'rm src/a.py'") == []  # inside the scope
+    assert hit('Get-Content f | Select-String -Pattern "stairs|move" -Context 3') == []
+
+
+from test_e2e import project  # noqa: E402,F401  (fixture)
+
+
+def test_overlay_tree_handles_files_directories_deletions_and_odd_names(project):
+    from agent_board.project import load
+    from agent_board.store import Store
+
+    root = project
+    store = Store(load(root))
+    names = ["dữliệu/tệp.txt", "a[1].txt", "plain.txt"]
+    for n in names:
+        (root / n).parent.mkdir(parents=True, exist_ok=True)
+        (root / n).write_text("base\n", encoding="utf-8")
+    base = store.snapshot()
+    ls = lambda tree: sorted(store.git("ls-tree", "-r", "--name-only", "-z", tree).split("\0"))[1:]
+
+    (root / "dữliệu" / "tệp.txt").write_text("lead\n", encoding="utf-8")
+    (root / "a[1].txt").unlink()
+    source = store.snapshot()
+    out = store.overlay_tree(base, source, ["dữliệu/tệp.txt", "a[1].txt"])
+    assert store.git("show", f"{out}:dữliệu/tệp.txt").strip() == "lead"  # content taken from the source
+    assert "a[1].txt" not in ls(out) and "plain.txt" in ls(out)  # deleted in the source, untouched path kept
+
+    # a file replaced by a directory, and a directory replaced by a file
+    (root / "plain.txt").unlink()
+    (root / "plain.txt").mkdir()
+    (root / "plain.txt" / "inner.txt").write_text("inner\n")
+    (root / "dữliệu" / "tệp.txt").unlink()
+    (root / "dữliệu").rmdir()
+    (root / "dữliệu").write_text("now a file\n", encoding="utf-8")
+    source2 = store.snapshot()
+    out2 = store.overlay_tree(base, source2, ["plain.txt", "dữliệu"])
+    assert "plain.txt/inner.txt" in ls(out2) and "plain.txt" not in [p for p in ls(out2) if "/" not in p]
+    assert "dữliệu" in ls(out2) and "dữliệu/tệp.txt" not in ls(out2)
+    assert store.overlay_tree(base, base, ["plain.txt"]) == base  # nothing to change: same tree

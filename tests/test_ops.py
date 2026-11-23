@@ -120,3 +120,104 @@ def test_handoff_tells_the_next_lead_what_to_do(edit_project):
     board(root, "accept", "T001")
     out = board(root, "handoff").stdout
     assert "board final-guard" in out and "board archive .plan" in out
+
+
+def test_linked_worktree_without_its_own_delegate_dir_shares_the_main_config(edit_project):
+    from test_e2e import run
+
+    root = edit_project
+    worktree = root.parent / "wt"
+    subprocess.run(["git", "worktree", "add", "-q", "-b", "feat", str(worktree)], cwd=root, check=True)
+    import shutil
+
+    for fake in ("fake_generic.py", "fake_claude.py", "fake_edit.py"):  # untracked fixture workers: copy them to the worktree
+        shutil.copy(root / fake, worktree / fake)
+    shutil.rmtree(worktree / ".delegate")  # as in a project that git-ignores .delegate: a new worktree lacks it
+    script = str(root / ".delegate" / "kit" / "board.py")
+    assert "shared from the main worktree" in run(worktree, script, "doctor").stdout
+    (worktree / "w.txt").write_text("x\n")
+    spec = edit_spec(worktree, "w", ["w.txt"], ["WRITE: w.txt one"])
+    assert run(worktree, script, "add", str(spec)).stdout.strip() == "T001"
+    assert (worktree / ".plan" / "board" / "T001.json").exists()  # the board stays in the worktree
+    assert not (root / ".plan" / "board" / "T001.json").exists()
+    out = run(worktree, script, "dispatch").stdout
+    assert "T001" in out
+    assert (worktree / "w.txt").read_text() == "one\n"  # the worker edited this worktree, not the main one
+    assert not (root / "w.txt").exists()
+
+
+def git(cwd, *args):
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
+
+
+def test_main_worktree_root_for_linked_normal_bare_and_separate_git_dir_repos(tmp_path):
+    from pathlib import Path
+
+    from agent_board.project import main_worktree_root
+
+    def make(path):
+        path.mkdir(parents=True)
+        git(path, "init", "-q", "-b", "main")
+        git(path, "config", "user.email", "t@t")
+        git(path, "config", "user.name", "t")
+        (path / "f.txt").write_text("x\n")
+        git(path, "add", "-A")
+        git(path, "commit", "-qm", "init")
+        return path
+
+    main = make(tmp_path / "main")
+    git(main, "worktree", "add", "-q", "-b", "b1", str(tmp_path / "wt"))
+    assert main_worktree_root(tmp_path / "wt") == main.resolve()  # a linked worktree finds the main one
+    assert main_worktree_root(main) is None  # the main worktree is not a linked one
+
+    # a bare repository has no main worktree: its parent folder must not be mistaken for one
+    (tmp_path / ".delegate").mkdir()
+    (tmp_path / ".delegate" / "config.toml").write_text("[board]\n")  # an unrelated config next to it
+    bare = tmp_path / "repo.git"
+    git(tmp_path, "clone", "-q", "--bare", str(main), str(bare))
+    git(bare, "worktree", "add", "-q", "-b", "b2", str(tmp_path / "wt2"))
+    assert main_worktree_root(tmp_path / "wt2") is None
+
+    # `--separate-git-dir`: git lists the git directory itself as the main worktree and records nowhere where
+    # the real working tree is, so it cannot be found: no sharing, and never the git directory as a guess
+    sep = tmp_path / "sep"
+    sep.mkdir()
+    git(sep, "init", "-q", "-b", "main", "--separate-git-dir", str(tmp_path / "elsewhere.git"))
+    git(sep, "config", "user.email", "t@t")
+    git(sep, "config", "user.name", "t")
+    (sep / "f.txt").write_text("x\n")
+    git(sep, "add", "-A")
+    git(sep, "commit", "-qm", "init")
+    git(sep, "worktree", "add", "-q", "-b", "b3", str(tmp_path / "wt3"))
+    assert main_worktree_root(tmp_path / "wt3") is None
+
+
+def test_shared_config_survives_a_board_dir_inside_delegate(edit_project):
+    import shutil
+
+    from test_e2e import run
+
+    root = edit_project
+    config = root / ".delegate" / "config.toml"
+    config.write_text(config.read_text().replace('dir = ".plan/board"', 'dir = ".delegate/board"', 1))
+    worktree = root.parent / "wt-inner"
+    subprocess.run(["git", "worktree", "add", "-q", "-b", "inner", str(worktree)], cwd=root, check=True)
+    shutil.rmtree(worktree / ".delegate")
+    script = str(root / ".delegate" / "kit" / "board.py")
+    run(worktree, script, "add", str(edit_spec(worktree, "w", ["w.txt"], ["WRITE: w.txt one"])))
+    assert (worktree / ".delegate" / "board" / "T001.json").exists()  # the board dir is created in the worktree
+    # a board dir under .delegate/ must not make the worktree look like it has its own config
+    for _ in range(2):
+        assert "shared from the main worktree" in run(worktree, script, "doctor").stdout
+    assert "T001" in run(worktree, script, "list").stdout
+
+
+def test_a_bad_token_option_stops_with_a_clear_message(edit_project):
+    from test_e2e import run
+
+    root = edit_project
+    config = root / ".delegate" / "config.toml"
+    config.write_text(config.read_text().replace("[board]", '[board]\nmax_tokens = "lots"', 1))
+    result = run(root, ".delegate/kit/board.py", "list", check=False)
+    assert result.returncode and "board.max_tokens must be a whole number" in result.stderr
+    assert "Traceback" not in result.stderr

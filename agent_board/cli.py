@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -16,10 +17,10 @@ from . import drivers, install
 from .dispatch import (Dispatcher, commands, dispatcher_state, final_guard_state, fmt, kill_procs, reap_orphans,
                        requeue_orphans, run_commands, run_final_guard, slots, verify_commands)
 from .project import KIT_DIR, Project, load
-from .store import (ACCEPTED, CHANGES_REQUESTED, CLAIMABLE, LOCKING, NEEDS_ANSWER, OPEN, ORPHANED, PENDING,
+from .store import (ACCEPTED, CHANGES_REQUESTED, CLAIMABLE, DAMAGE_CHECKED, LOCKING, NEEDS_ANSWER, OPEN, ORPHANED, PENDING,
                     REVERTED, SUBMITTED, WORKER_FAILED, Store, context_files, render_context, review_checklist,
-                    smoke_after, check_damage, destructive_commands, now, replace_sections, scope_pathspec, scope_paths, scopes_overlap,
-                    section_commands, set_flags)
+                    smoke_after, check_damage, destructive_commands, flag, now, parse_indexes, replace_sections,
+                    review_items, scope_pathspec, scope_paths, scopes_overlap, section_commands, set_flags)
 
 # A line declaring a function or class (Python, JS/TS): changing one changes a public API
 SIGNATURE = re.compile(r"^\s*((async\s+)?def |class |(export\s+)?(default\s+)?(async\s+)?function |export\s+(const|class) )")
@@ -31,8 +32,10 @@ lead:
   board dispatch [--watch] [--detach] [--parallel N] [--task-timeout MIN] [--idle-timeout MIN]
   board handoff                     summary for the next lead: features, tasks, flags, what to run next
   board wait [--timeout S]          block until no task is open (or no dispatcher is running)
-  board list | show <id> | accept <id> [--force] [--checked] | reject <id> <feedback.md> | revert <id> [--all]
+  board list | show <id> | accept <id> [--force] [--checked | --checked-items N,N] [--deferred N,N]
+  board reject <id> <feedback.md> | revert <id> [--all]
   board restore <id> [--overwrite]  re-apply a task's changes to its files that another task changed/deleted
+  board adopt <id> [paths ...]      take YOUR edits to a finished task's flagged files into its state (then accept)
   board requeue <id> [--worker W] [--model M]
   board answer <id> <answer.md>     answer a worker's question (needs_answer); the task runs again
                                     (a `## Scope` / `## Verify` section in answer or feedback replaces the spec's)
@@ -223,6 +226,12 @@ def detach_dispatcher(project: Project, store: Store, args: argparse.Namespace) 
     rel = log_path.relative_to(project.root).as_posix()
     print(f"Dispatcher started in the background (pid {proc.pid}); log: {rel}. "
           "Follow it with `board status` / `board wait`.")
+    print("Note: a detached dispatcher outlives your session but nothing tells you when the tasks are done. "
+          "If your harness can run a command in the background and notify you when it exits, run "
+          "`board wait` that way. It exits 0 when no task is open (done, or waiting for your answer), 2 after "
+          "--timeout seconds (default 3600) with tasks still open, 3 when no dispatcher is running: only exit 0 "
+          "means done, so read the exit code and the list it prints. Otherwise check `board list` yourself. "
+          "Do not promise the user a notification you have not set up.")
 
 
 def print_slot(slot: dict) -> None:
@@ -444,7 +453,12 @@ def cmd_handoff(project: Project, store: Store, args: argparse.Namespace) -> Non
         steps.append(f"{', '.join(by(ORPHANED))} lost their dispatcher: `board dispatch --detach` resumes them")
     for task_id in damaged:
         steps.append(f"{task_id}: files changed after it finished: `board show {task_id}`, then "
-                     f"`board restore {task_id}` and review the suspect task")
+                     f"`board restore {task_id}` (or `board adopt {task_id}` if the edit is yours) and review the "
+                     "suspect task")
+    for t in tasks:
+        if t.get("review", {}).get("deferred"):
+            steps.append(f"{t['id']} was accepted with review item(s) no one verified yet: tell the user "
+                         f"(`board show {t['id']}`) and list them in your final report")
     for task_id in by(NEEDS_ANSWER):
         steps.append(f"{task_id} asks a question: `board show {task_id}`, then `board answer {task_id} <answer.md>`")
     if review := by(SUBMITTED, WORKER_FAILED):
@@ -494,7 +508,10 @@ def cmd_show(project: Project, store: Store, args: argparse.Namespace) -> None:
         print(f"tokens: {sum(runs):,} over {len(runs)} run(s) ({', '.join(f'{r:,}' for r in runs)}); "
               f"changed lines +{added}/-{deleted}{per_line}")
     if any(f["kind"] == "damaged" for f in task.get("flags", [])):
-        print(f"  -> `board restore {task['id']}` re-applies the task's saved changes to those files")
+        print(f"  -> `board restore {task['id']}` re-applies the task's saved changes to those files; "
+              f"`board adopt {task['id']}` keeps your edits to them instead")
+    for adopted in task.get("adopted", []):
+        print(f"note: {adopted['at']} lead adopted its own edits to {', '.join(adopted['files'])}")
     if task.get("quota_note"):
         print(f"\n=== Last run stopped on quota\n{task['quota_note']}")
     for change in task.get("model_history", []):
@@ -524,7 +541,14 @@ def cmd_show(project: Project, store: Store, args: argparse.Namespace) -> None:
     if (deps := smoke_after(task["spec"])) is not None and not task.get("smoke"):
         print(f"\n=== Smoke: the board runs it once {', '.join(dict.fromkeys([*deps, task['id']]))} are accepted")
     if checklist := review_checklist(task["spec"]):
-        print(f"\n=== Review checklist (check each, then `board accept {task['id']} --checked`)\n{checklist}")
+        print(f"\n=== Review checklist (check each, then `board accept {task['id']} --checked`; items you cannot "
+              f"verify yourself: `--deferred N`)\n{checklist}")
+        for n, item in enumerate(review_items(task["spec"]), 1):
+            print(f"  [{n}] {item}")
+    if task.get("review", {}).get("deferred"):
+        r = task["review"]
+        print(f"\n=== Review: checked {r['checked'] or 'none'}, WAITING FOR A HUMAN: "
+              + "; ".join(f"{i}. {r['items'][i - 1]}" for i in r["deferred"]))
     if not task.get("result_tree"):
         return
     trees = (task.get("first_base_tree") or task["base_tree"], task["result_tree"])
@@ -553,21 +577,48 @@ def cmd_accept(project: Project, store: Store, args: argparse.Namespace) -> None
     current = store.snapshot()
     check_damage(store, current)
     task = store.load(args.id)
-    if review_checklist(task["spec"]) and not args.checked:
-        raise SystemExit(f"{task['id']} has a ## Review checklist (`board show {task['id']}`): go through it, then "
-                         f"`board accept {task['id']} --checked`.")
+    items = review_items(task["spec"])
+    checked: list[int] = []
+    deferred: list[int] = []
+    if not items and (args.checked_items or args.deferred):
+        raise SystemExit(f"{task['id']} has no ## Review checklist: --checked-items / --deferred do not apply")
+    if items:
+        checked = parse_indexes(args.checked_items, len(items), "--checked-items")
+        deferred = parse_indexes(args.deferred, len(items), "--deferred")
+        if args.checked:  # all items, except the ones handed to a human
+            checked = sorted({*checked, *(i for i in range(1, len(items) + 1) if i not in deferred)})
+        both = sorted(set(checked) & set(deferred))
+        if both:
+            raise SystemExit(f"{task['id']}: item(s) {', '.join(map(str, both))} are both checked and --deferred")
+        open_items = [i for i in range(1, len(items) + 1) if i not in checked and i not in deferred]
+        if open_items:
+            listing = "\n".join(f"  {i}. {items[i - 1]}" for i in open_items)
+            raise SystemExit(
+                f"{task['id']} has a ## Review checklist (`board show {task['id']}`); these items are not resolved:\n"
+                f"{listing}\nCheck them yourself and run `board accept {task['id']} --checked` (all of them) or "
+                f"`--checked-items 1,3`. Do not mark an item you cannot verify (a visual check, a real device or "
+                f"service): hand it to the user with `--deferred N`; it stays listed as waiting for a human.")
     damaged = [f for f in task.get("flags", []) if f["kind"] == "damaged"]
     if damaged and not args.force:
         print_flags(task)
-        raise SystemExit(f"{task['id']}: its files changed after it finished (above). Restore them with "
-                         f"`board restore {task['id']}`, or accept the current state with --force.")
+        raise SystemExit(f"{task['id']}: its files changed after it finished (above). If the change is yours "
+                         f"(a fix you made on purpose), `board adopt {task['id']}` takes it into the task and keeps "
+                         f"the other checks. Otherwise restore the files with `board restore {task['id']}`; "
+                         "`--force` accepts the current state and skips the damage check entirely.")
     for f in task_flags(task, store.all()):
         if f["kind"] in ("upstream", "hit"):
             print(f"warning ({f['kind']}): {f['message']}", file=sys.stderr)
     task.update(status=ACCEPTED, accepted_tree=current, accepted_at=now())
     set_flags(task, "damaged", [])  # the accepted state is the current one
+    if items:
+        task["review"] = {"items": items, "checked": checked, "deferred": deferred}
+        set_flags(task, "deferred", [flag(
+            "warn", f"accepted with {len(deferred)} review item(s) waiting for a human: "
+            + "; ".join(f"{i}. {items[i - 1]}" for i in deferred))] if deferred else [])
     store.save(task)
     print(f"{task['id']} accepted")
+    if deferred:
+        print(f"Waiting for a human to verify: {', '.join(f'{i}. {items[i - 1]}' for i in deferred)}")
     run_smokes(project, store)
 
 
@@ -604,6 +655,57 @@ def cmd_smoke(project: Project, store: Store, args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def cmd_adopt(project: Project, store: Store, args: argparse.Namespace) -> None:
+    """Take the lead's own edits to a finished task's files into the task's state.
+
+    When the lead fixes a few lines after a worker submitted, the task is flagged `damaged` (its
+    files changed after it finished) and `accept` refuses. `adopt` re-baselines exactly the
+    flagged files (or the paths given, which must be flagged) to their current content, records
+    it on the task (`show` prints it), and leaves every other safety check on. Narrower than
+    `accept --force`, which skips the damage check for the whole task.
+
+    Damage that a worker task's own diff caused (flag `culprit_files`) is never adopted as the
+    lead's: name the paths you really edited, or pass --force to take all of it."""
+    check_damage(store, store.snapshot())
+    task = store.load(args.id)
+    if task["status"] not in DAMAGE_CHECKED:
+        raise SystemExit(f"{task['id']} is {task['status']}: only a submitted, accepted or needs_answer task "
+                         "has a finished state to adopt edits into")
+    damaged = next((f for f in task.get("flags", []) if f["kind"] == "damaged"), None)
+    if not damaged:
+        print(f"{task['id']}: no files changed after it finished, nothing to adopt")
+        return
+    flagged = list(damaged["files"])
+    named = [posixpath.normpath(p.replace("\\", "/")) for p in args.paths]
+    unknown = [p for p in named if p not in flagged]
+    if unknown:
+        raise SystemExit(f"{task['id']}: not flagged as changed after it finished: {', '.join(unknown)} "
+                         f"(flagged: {', '.join(flagged)})")
+    chosen = named or flagged
+    workers = damaged.get("culprits", [])
+    theirs = [p for p in chosen if p in damaged.get("culprit_files", [])]
+    if theirs and not named and not args.force:
+        raise SystemExit(f"{task['id']}: {', '.join(theirs)} changed because of task(s) {', '.join(workers)} "
+                         f"(a worker), not because of you. `board restore {task['id']}` puts them back; "
+                         f"`board adopt {task['id']} <paths>` takes only the files you edited yourself; "
+                         "`--force` takes all of it.")
+    if theirs:
+        print(f"warning: adopting {', '.join(theirs)}, which task(s) {', '.join(workers)} changed", file=sys.stderr)
+    field = "accepted_tree" if task["status"] == ACCEPTED and task.get("accepted_tree") else "result_tree"
+    current = store.snapshot()
+    new_tree = store.overlay_tree(task[field], current, chosen)
+
+    def apply(fresh: dict) -> None:
+        fresh[field] = new_tree
+        fresh.setdefault("adopted", []).append({"at": now(), "files": chosen})
+
+    store.update(task["id"], apply)
+    check_damage(store, current)
+    left = next((f["files"] for f in store.load(task["id"]).get("flags", []) if f["kind"] == "damaged"), [])
+    print(f"{task['id']}: adopted the current state of {', '.join(chosen)}"
+          + (f"; still flagged: {', '.join(left)}" if left else ""))
+
+
 def cmd_restore(project: Project, store: Store, args: argparse.Namespace) -> None:
     """Re-apply the task's saved changes to the files flagged as damaged (or its whole scope).
 
@@ -617,23 +719,14 @@ def cmd_restore(project: Project, store: Store, args: argparse.Namespace) -> Non
     pathspec = damaged["files"] if damaged else scope_pathspec(scope_paths(task["spec"]))
     if not pathspec:
         raise SystemExit(f"{task['id']} has no scope and no damage flag: nothing to restore")
-    target = (task.get("accepted_tree") if task["status"] == ACCEPTED else None) or task["result_tree"]
-    source = store.snapshot() if args.overwrite else (task.get("first_base_tree") or task["base_tree"])
-    patch = store.dir / f"{task['id']}.restore.patch"
-    store.git("diff", "--binary", f"--output={patch}", source, target, "--", *pathspec)
-    try:
-        if not patch.stat().st_size:
-            print(f"{task['id']}: nothing to restore")
-            return
-        try:
-            store.git("apply", "--check", str(patch))
-        except subprocess.CalledProcessError as exc:
-            raise SystemExit(f"{task['id']}: the saved changes do not apply cleanly, nothing changed:\n"
-                             f"{exc.stderr.strip()}\nRun `board restore {task['id']} --overwrite` to write these "
-                             "files as the task left them (later edits to them are lost).")
-        store.git("apply", str(patch))
-    finally:
-        patch.unlink(missing_ok=True)
+    outcome, detail = store.restore_task_files(task, pathspec, overwrite=args.overwrite)
+    if outcome == "nothing":
+        print(f"{task['id']}: nothing to restore")
+        return
+    if outcome == "conflict":
+        raise SystemExit(f"{task['id']}: the saved changes do not apply cleanly, nothing changed:\n"
+                         f"{detail}\nRun `board restore {task['id']} --overwrite` to write these "
+                         "files as the task left them (later edits to them are lost).")
     left = check_damage(store).get(task["id"])
     print(f"{task['id']} restored" + (f"; still differing: {', '.join(left)}" if left else ""))
 
@@ -838,8 +931,13 @@ def cmd_doctor(project: Project, store: Store, _: argparse.Namespace) -> None:
             else "vendored" if KIT_DIR.is_relative_to(project.root) else "linked")
     print(f"project:  {project.root.as_posix()}")
     print(f"kit:      {KIT_DIR.as_posix()} ({kind})")
-    print(f"config:   .delegate/config.toml {'found' if project.has_config else 'MISSING (run board init)'}")
+    where = (f"shared from the main worktree ({project.delegate_dir.as_posix()}); board and plan stay here"
+             if project.shares_main_config else ".delegate/config.toml")
+    print(f"config:   {where} {'found' if project.has_config else 'MISSING (run board init)'}")
     print(f"board:    {project.board['dir']} ({'git-ignored' if store.board_ignored() else 'NOT git-ignored'})")
+    if project.board.get("max_tokens"):
+        print(f"budget:   board.max_tokens = {project.board['max_tokens']:,} per worker run: it only stops a run when "
+              "the worker CLI reports token usage while it runs (most do at the end only; `warn_tokens` covers those)")
     print(f"leads:    {', '.join(project.config['lead']['agents']) or '-'}")
     names = list(dict.fromkeys([project.board["default_worker"], *project.config["workers"]]))
     print("workers:")
@@ -882,7 +980,18 @@ def main() -> None:
     p = sub.add_parser("accept")
     p.add_argument("id")
     p.add_argument("--force", action="store_true", help="accept although the task's files changed after it finished")
-    p.add_argument("--checked", action="store_true", help="confirm you went through the spec's ## Review checklist")
+    p.add_argument("--checked", action="store_true",
+                   help="you verified every item of the spec's ## Review checklist (except any --deferred)")
+    p.add_argument("--checked-items", metavar="N,N",
+                   help="you verified only these checklist items, numbered as `board show` prints them (1,3)")
+    p.add_argument("--deferred", metavar="N,N",
+                   help="checklist items you cannot verify (visual, device, real service): accept anyway, but "
+                        "they stay listed as waiting for a human")
+    p = sub.add_parser("adopt")
+    p.add_argument("id")
+    p.add_argument("paths", nargs="*", help="flagged files to adopt (default: every flagged file)")
+    p.add_argument("--force", action="store_true",
+                   help="also adopt files that a worker task changed (by default only your own edits)")
     p = sub.add_parser("restore")
     p.add_argument("id")
     p.add_argument("--overwrite", action="store_true",
@@ -930,12 +1039,12 @@ def main() -> None:
         cmd_check_command(project, Store(project), args)
         return
     if args.cmd in ("add", "dispatch", "accept", "reject", "answer", "revert", "requeue", "kill-cmd", "archive",
-                    "restore", "final-guard", "smoke"):
+                    "restore", "adopt", "final-guard", "smoke"):
         lead_only(args.cmd)
     project = load()
     store = Store(project)
     {"add": cmd_add, "dispatch": cmd_dispatch, "status": cmd_status, "inspect": cmd_inspect,
-     "kill-cmd": cmd_kill_cmd, "list": cmd_list, "show": cmd_show, "accept": cmd_accept, "restore": cmd_restore,
+     "kill-cmd": cmd_kill_cmd, "list": cmd_list, "show": cmd_show, "accept": cmd_accept, "restore": cmd_restore, "adopt": cmd_adopt,
      "final-guard": cmd_final_guard, "handoff": cmd_handoff, "smoke": cmd_smoke,
      "reject": cmd_reject, "answer": cmd_answer, "locked": cmd_locked, "revert": cmd_revert, "requeue": cmd_requeue, "wait": cmd_wait,
      "archive": cmd_archive, "doctor": cmd_doctor}[args.cmd](project, store, args)

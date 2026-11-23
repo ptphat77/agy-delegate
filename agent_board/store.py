@@ -171,6 +171,32 @@ def review_checklist(spec: str) -> str:
     return re.sub(r"<!--.*?-->", "", section(spec, "Review"), flags=re.S).strip()
 
 
+def review_items(spec: str) -> list[str]:
+    """The lead's `## Review` checklist as numbered items (1-based by position): its `- [ ]` /
+    `- [x]` lines, or the whole text as the single item when it has no checkbox lines; [] when
+    the spec has no checklist."""
+    text = review_checklist(spec)
+    if not text:
+        return []
+    boxes = [m.group(1).strip() for m in re.finditer(r"^\s*[-*]\s*\[[ xX]?\]\s*(.*)$", text, re.M)]
+    return boxes or [text]
+
+
+def parse_indexes(value: str | None, count: int, option: str) -> list[int]:
+    """`"1,3"` -> [1, 3]; `"all"` -> every index 1..count. Raises SystemExit on a bad or out-of-range index."""
+    if not value:
+        return []
+    if value == "all":
+        return list(range(1, count + 1))
+    out: list[int] = []
+    for part in value.split(","):
+        part = part.strip()
+        if not part.isdigit() or not 1 <= int(part) <= count:
+            raise SystemExit(f"{option}: '{part}' is not an item number (the checklist has {count}: 1-{count})")
+        out.append(int(part))
+    return out
+
+
 def parse_report(report: str) -> dict[str, str]:
     """The fields of a `WORKER REPORT` (see kit/worker-rules.md): `Verify` holds the command
     line followed by its pasted output."""
@@ -277,6 +303,9 @@ def _glob_regex(pattern: str) -> str:
 
 _SEGMENTS = re.compile(r"\s*(?:&&|\|\||;|\||\r?\n)\s*")
 _TOKENS = re.compile(r'"[^"]*"|\'[^\']*\'|\S+')
+_SEPARATORS = ("&&", "||", ";", "|", "\r\n", "\n")
+
+
 GIT_DESTRUCTIVE = {"checkout", "restore", "reset", "stash", "clean", "rm", "switch"}
 DELETERS = {"rm", "del", "erase", "rd", "rmdir", "remove-item", "ri", "unlink", "rimraf",
             "mv", "move", "move-item", "mi"}
@@ -301,47 +330,155 @@ def _repo_path(root: Path, cwd: str, arg: str) -> str | None:
     return rel
 
 
+def split_segments(command: str, escape: str = "") -> list[str]:
+    """Split a shell command line into its simple commands on `&&`, `||`, `;`, `|` and newlines,
+    but not inside single or double quotes: `Select-String -Pattern "a|move"` is ONE command.
+    Splitting inside the quotes made the quoted word look like a command of its own and flagged a
+    read-only command as destructive.
+
+    `escape` is the escape character of the shell the line is written for: "\\" (bash: `\\"` does not
+    close a double-quoted string and outside quotes `\\` takes the next character literally), "`"
+    (PowerShell, the same with a backtick), or "" for none. Single quotes never process escapes.
+    The shell is unknown, so callers try each and merge what they find.
+
+    A quote still open at the end means the line is not valid shell as written: fall back to the
+    naive split, so that nothing after a stray quote can hide a destructive command."""
+    segments: list[str] = []
+    start, quote, i = 0, "", 0
+    while i < len(command):
+        ch = command[i]
+        if escape and ch == escape and quote != "'" and i + 1 < len(command):
+            i += 2  # the next character is literal (it cannot close a quote or separate commands)
+        elif quote:
+            if ch == quote:
+                quote = ""
+            i += 1
+        elif ch in "\"'":
+            quote = ch
+            i += 1
+        else:
+            sep = next((s for s in _SEPARATORS if command.startswith(s, i)), None)
+            if sep is None:
+                i += 1
+            else:
+                segments.append(command[start:i].strip())
+                i += len(sep)
+                start = i
+    if quote:
+        return _SEGMENTS.split(command)
+    segments.append(command[start:].strip())
+    return segments
+
+
+def _substitutions(text: str, backticks: bool) -> list[str]:
+    """Commands run by command substitution inside `text`: the inside of each `$( ... )` (nested ones
+    included, in quotes or not) and, when `backticks`, of each pair of backticks (bash)."""
+    found: list[str] = []
+    i = 0
+    while (i := text.find("$(", i)) != -1:
+        depth, j = 1, i + 2
+        while j < len(text) and depth:
+            depth += {"(": 1, ")": -1}.get(text[j], 0)
+            j += 1
+        found.append(text[i + 2:j - 1] if depth == 0 else text[i + 2:])
+        i += 2
+    if backticks:
+        found += re.findall(r"`([^`]+)`", text)
+    return found
+
+
+_POSIX_SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "ash"}
+_POWERSHELLS = {"pwsh", "powershell"}
+
+
+def _unquote(word: str) -> str:
+    """`word` without ONE pair of enclosing quotes (so `"bash -c 'x'"` keeps the inner quotes)."""
+    return word[1:-1] if len(word) >= 2 and word[0] == word[-1] and word[0] in "\"'" else word
+
+
+def _inner_script(head: str, words: list[str]) -> str | None:
+    """The script a shell wrapper runs (`bash -lc 'a && b'`, `powershell -Command "..."`, `cmd /c ...`,
+    `eval ...`), which is a command line of its own, or None."""
+    if head in _POSIX_SHELLS:
+        for i, word in enumerate(words[1:], 1):
+            if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", word) and i + 1 < len(words):
+                return words[i + 1]
+    elif head in _POWERSHELLS:
+        for i, word in enumerate(words[1:], 1):
+            if word.lower() in ("-command", "-c", "-cmd"):
+                return " ".join(words[i + 1:])
+    elif head == "cmd":
+        for i, word in enumerate(words[1:], 1):
+            if word.lower() in ("/c", "/k", "/r"):
+                return " ".join(words[i + 1:])
+    elif head == "eval":
+        return " ".join(words[1:])
+    return None
+
+
+def _scan(command: str, shown: str, scope: list[str], root: Path, escape: str, hits: list[dict],
+          cwd: str = "", depth: int = 0) -> None:
+    """Add to `hits` the destructive commands in `command` (reported as `shown`): the ones on its
+    command line, in command substitutions and in the script of a shell wrapper, recursively."""
+    if depth > 4:
+        return
+    for segment in split_segments(command, escape):
+        for inner in _substitutions(segment, backticks=escape == "\\"):
+            _scan(inner, shown, scope, root, escape, hits, cwd, depth + 1)
+        words = [_unquote(w) for w in _TOKENS.findall(segment)]
+        while words and words[0] in ("&", "sudo", "command", "exec"):
+            words = words[1:]
+        if not words:
+            continue
+        head = words[0].replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe")
+        if script := _inner_script(head, words):
+            _scan(script, shown, scope, root, escape, hits, cwd, depth + 1)
+            continue
+        if head in ("cd", "set-location", "sl", "pushd", "chdir") and len(words) > 1:
+            cwd = _repo_path(root, cwd, words[-1]) or cwd
+            continue
+        if head == "git":
+            rest, git_cwd = words[1:], cwd
+            while len(rest) > 1 and rest[0] in ("-C", "-c"):
+                if rest[0] == "-C":
+                    git_cwd = _repo_path(root, cwd, rest[1]) or cwd
+                rest = rest[2:]
+            sub = rest[0] if rest else ""
+            if sub not in GIT_DESTRUCTIVE or (sub == "stash" and rest[1:2] in (["list"], ["show"])):
+                continue
+            args = rest[rest.index("--") + 1:] if "--" in rest else [a for a in rest[1:] if not a.startswith("-")]
+            paths = [p for p in (_repo_path(root, git_cwd, a) for a in args) if p]
+            hits.append({"command": shown, "reason": f"git {sub}", "paths": paths or ["."]})
+            continue
+        if head in DELETERS and scope:
+            args = [a for a in words[1:] if not a.startswith("-")]
+            if head in MOVERS and len(args) > 1:
+                args = args[:-1]  # the destination
+            paths = [p for p in (_repo_path(root, cwd, a) for a in args) if p]
+            outside = [p for p in paths if p == "." or not in_scope(_literal_prefix(p) or ".", scope)]
+            if outside:
+                verb = "moves" if head in MOVERS else "deletes"
+                hits.append({"command": shown, "reason": f"{verb} files outside the scope", "paths": outside})
+
+
 def destructive_commands(commands: list[str], scope: list[str], root: Path) -> list[dict]:
     """Commands that can destroy work in a shared working tree: git checkout / restore / reset /
     stash / clean / rm / switch (banned for workers whatever their arguments), and deleting or
     moving files outside the task's scope (rm, del, Remove-Item, mv...). Heuristic, from the
-    command text: `cd` inside the command is followed, paths outside the repo are ignored.
+    command text: `cd` inside the command is followed, paths outside the repo are ignored, quoted
+    text is not split on separators, and commands hidden in a shell wrapper (`bash -lc '...'`,
+    `powershell -Command ...`, `cmd /c ...`, `eval`) or in `$( ... )` are looked at too. The shell a
+    line is for is unknown, so it is read with each escape convention (bash `\\`, PowerShell backtick,
+    none) and the hits merged. Commands inside other interpreters' strings (`python -c`) are not seen.
     Returns [{command, reason, paths}], paths relative to the repo root ('.' = whole tree)."""
     hits: list[dict] = []
     for command in commands:
-        cwd = ""
-        for segment in _SEGMENTS.split(command):
-            words = [w.strip("\"'") for w in _TOKENS.findall(segment)]
-            while words and words[0] in ("&", "sudo", "command", "exec"):
-                words = words[1:]
-            if not words:
-                continue
-            head = words[0].replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe")
-            if head in ("cd", "set-location", "sl", "pushd", "chdir") and len(words) > 1:
-                cwd = _repo_path(root, cwd, words[-1]) or cwd
-                continue
-            if head == "git":
-                rest, git_cwd = words[1:], cwd
-                while len(rest) > 1 and rest[0] in ("-C", "-c"):
-                    if rest[0] == "-C":
-                        git_cwd = _repo_path(root, cwd, rest[1]) or cwd
-                    rest = rest[2:]
-                sub = rest[0] if rest else ""
-                if sub not in GIT_DESTRUCTIVE or (sub == "stash" and rest[1:2] in (["list"], ["show"])):
-                    continue
-                args = rest[rest.index("--") + 1:] if "--" in rest else [a for a in rest[1:] if not a.startswith("-")]
-                paths = [p for p in (_repo_path(root, git_cwd, a) for a in args) if p]
-                hits.append({"command": command, "reason": f"git {sub}", "paths": paths or ["."]})
-                continue
-            if head in DELETERS and scope:
-                args = [a for a in words[1:] if not a.startswith("-")]
-                if head in MOVERS and len(args) > 1:
-                    args = args[:-1]  # the destination
-                paths = [p for p in (_repo_path(root, cwd, a) for a in args) if p]
-                outside = [p for p in paths if p == "." or not in_scope(_literal_prefix(p) or ".", scope)]
-                if outside:
-                    verb = "moves" if head in MOVERS else "deletes"
-                    hits.append({"command": command, "reason": f"{verb} files outside the scope", "paths": outside})
+        found: list[dict] = []
+        for escape in ("\\", "`", ""):
+            _scan(command, command, scope, root, escape, found)
+        for hit in found:
+            if hit not in hits:
+                hits.append(hit)
     return hits
 
 
@@ -407,9 +544,12 @@ def check_damage(store: "Store", current: str | None = None, skip: set[str] | fr
             suspects = strong or weak
             detail = ", ".join(p + (" (deleted)" if s == "D" else "") for s, p in hits)
             during = f"during {', '.join(suspects)}" if suspects else "by the lead or an unknown process"
+            # the files a worker task's own diff touched: the only ones that are provably its doing (the
+            # lead may have edited the others meanwhile), so the only ones `auto_restore_victims` puts back
+            culprit_files = [p for p in files if any(p in touched(x) for x in ran if x["id"] in strong)]
             flags.append(flag("danger" if any(s == "D" for s, _ in hits) else "warn",
                               f"files changed after {'accept' if accepted else 'submit'}, {during}: {detail}",
-                              files, suspects=suspects))
+                              files, suspects=suspects, culprits=strong, culprit_files=culprit_files))
             found[t["id"]] = files
         if set_flags(dict(t), "damaged", flags):
             store.update(t["id"], lambda fresh, flags=flags: set_flags(fresh, "damaged", flags))
@@ -449,6 +589,52 @@ class Store:
             return self.git("write-tree", env=env).strip()
         finally:
             Path(index).unlink(missing_ok=True)
+
+    def overlay_tree(self, base: str, source: str, paths: list[str]) -> str:
+        """A tree equal to `base` except that `paths` (literal file paths) take their state from
+        `source`: content and mode when `source` has the file, removed when it does not."""
+        fd, index = tempfile.mkstemp(prefix="board-index-")
+        os.close(fd)
+        os.unlink(index)
+        env = {**os.environ, "GIT_INDEX_FILE": index}
+        try:
+            self.git("read-tree", base, env=env)
+            for path in paths:
+                # drop whatever `base` has at or under the path (a file there, or a directory when the file
+                # was replaced by one), then add what `source` has: a file, several when it became a directory,
+                # or nothing when it is gone. Doing both avoids file/directory conflicts in the index.
+                present = self.git("ls-files", "-z", "--", f":(literal){path}", env=env).split("\0")
+                for name in filter(None, present):
+                    self.git("update-index", "--force-remove", "--", name, env=env)
+                for entry in filter(None, self.git("ls-tree", "-r", "-z", source, "--", path).split("\0")):
+                    meta, _, name = entry.partition("\t")
+                    mode, _, sha = meta.split(" ", 2)
+                    self.git("update-index", "--add", "--cacheinfo", f"{mode},{sha},{name}", env=env)
+            return self.git("write-tree", env=env).strip()
+        finally:
+            Path(index).unlink(missing_ok=True)
+
+    def restore_task_files(self, task: dict, pathspec: list[str], overwrite: bool = False) -> tuple[str, str]:
+        """Re-apply a finished task's saved changes to `pathspec` in the working tree.
+
+        The patch from the task's base to its result (or accepted state) is applied only when it
+        applies cleanly; `overwrite` instead writes those files exactly as the task left them.
+        Returns ("restored" | "nothing" | "conflict", git's message for a conflict)."""
+        target = (task.get("accepted_tree") if task["status"] == ACCEPTED else None) or task["result_tree"]
+        source = self.snapshot() if overwrite else (task.get("first_base_tree") or task["base_tree"])
+        patch = self.dir / f"{task['id']}.restore.patch"
+        self.git("diff", "--binary", f"--output={patch}", source, target, "--", *pathspec)
+        try:
+            if not patch.stat().st_size:
+                return "nothing", ""
+            try:
+                self.git("apply", "--check", str(patch))
+            except subprocess.CalledProcessError as exc:
+                return "conflict", exc.stderr.strip()
+            self.git("apply", str(patch))
+            return "restored", ""
+        finally:
+            patch.unlink(missing_ok=True)
 
     def changed_files(self, a: str, b: str, pathspec: list[str] | None = None) -> list[str]:
         return self.git("diff", "--name-only", a, b, *(["--", *pathspec] if pathspec else [])).splitlines()

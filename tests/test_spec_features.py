@@ -50,6 +50,62 @@ def test_review_checklist_must_be_checked(edit_project):
     assert task(root, "T001")["status"] == "accepted"
 
 
+def test_review_items_can_be_checked_one_by_one_or_deferred_to_a_human(edit_project):
+    root = edit_project
+    extra = ("## Review\n- [ ] the handler keeps the old status codes\n"
+             "- [ ] the page looks right in a browser\n- [ ] the migration runs on staging\n\n")
+    board(root, "add", str(edit_spec(root, "a", ["a.txt"], ["WRITE: a.txt one"], extra=extra)))
+    board(root, "dispatch")
+    shown = board(root, "show", "T001").stdout
+    assert "[1] the handler keeps the old status codes" in shown and "[3] the migration runs on staging" in shown
+
+    partial = board(root, "accept", "T001", "--checked-items", "1", check=False)
+    assert partial.returncode and "not resolved" in partial.stderr
+    assert "2. the page looks right in a browser" in partial.stderr and "3. the migration" in partial.stderr
+    assert board(root, "accept", "T001", "--checked-items", "9", check=False).returncode
+    overlap = board(root, "accept", "T001", "--checked-items", "1,2", "--deferred", "2", check=False)
+    assert overlap.returncode and "both" in overlap.stderr
+
+    out = board(root, "accept", "T001", "--checked", "--deferred", "2,3").stdout  # all items but the deferred ones
+    assert "Waiting for a human to verify: 2. the page looks right" in out
+    t = task(root, "T001")
+    assert t["status"] == "accepted" and t["review"]["checked"] == [1] and t["review"]["deferred"] == [2, 3]
+    assert "[deferred]" in board(root, "list").stdout
+    assert "WAITING FOR A HUMAN" in board(root, "show", "T001").stdout
+    assert "no one verified yet" in board(root, "handoff").stdout
+
+
+def test_checked_all_still_works_and_leaves_no_deferred_flag(edit_project):
+    root = edit_project
+    extra = "## Review\n- [ ] one\n- [ ] two\n\n"
+    board(root, "add", str(edit_spec(root, "a", ["a.txt"], ["WRITE: a.txt one"], extra=extra)))
+    board(root, "dispatch")
+    board(root, "accept", "T001", "--checked")
+    t = task(root, "T001")
+    assert t["review"]["checked"] == [1, 2] and t["review"]["deferred"] == [] and not t.get("flags")
+
+
+def test_checked_flag_may_come_before_the_task_id(edit_project):
+    root = edit_project
+    extra = "## Review\n- [ ] one\n\n"
+    board(root, "add", str(edit_spec(root, "a", ["a.txt"], ["WRITE: a.txt one"], extra=extra)))
+    board(root, "dispatch")
+    board(root, "accept", "--checked", "T001")  # --checked takes no value, so it cannot swallow the id
+    assert task(root, "T001")["status"] == "accepted"
+
+
+def test_review_options_without_a_checklist_are_refused(edit_project):
+    root = edit_project
+    board(root, "add", str(edit_spec(root, "a", ["a.txt"], ["WRITE: a.txt one"])))
+    board(root, "dispatch")
+    for option in ("--deferred", "--checked-items"):
+        refused = board(root, "accept", "T001", option, "1", check=False)
+        assert refused.returncode and "no ## Review checklist" in refused.stderr
+    assert task(root, "T001")["status"] == "submitted"
+    board(root, "accept", "T001", "--checked")  # a bare --checked stays harmless when there is no checklist
+    assert task(root, "T001")["status"] == "accepted"
+
+
 def test_smoke_after_runs_once_its_tasks_are_accepted(edit_project):
     root = edit_project
     board(root, "add", str(edit_spec(root, "a", ["a.txt"], ["WRITE: a.txt one"])))

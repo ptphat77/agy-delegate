@@ -16,6 +16,9 @@ guard_baseline = false       # run the Guard once before the worker starts, so `
 parallel = 1                 # tasks run at once when their ## Scope paths do not overlap
 # context_max_kb = 64       # size limit of the `## Context files` pasted into a brief
 # block_destructive = true   # claude workers: a hook blocks git checkout/reset/... and deletes outside the scope
+# auto_restore_victims = false  # put back files of a finished task that another worker task changed/deleted (never the lead's edits)
+# warn_tokens = 0            # flag a task that used more tokens than this in total (0 = off)
+# max_tokens = 0             # kill one worker run over this many tokens, no retry (0 = off). Only works for a worker CLI that reports usage WHILE it runs; most report it only at the end (then use warn_tokens). Tokens are counted as the CLI reports them: they are not comparable between drivers
 # test_globs = ["*_test.*", "test_*", "*.test.*", "*.spec.*", "tests/**", "__tests__/**"]  # deleted tests are flagged
 # test_count_regex = "(\\d+) passed"  # count tests in Guard output; fewer than the baseline is flagged (needs guard_baseline)
 

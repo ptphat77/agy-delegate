@@ -376,6 +376,7 @@ class Dispatcher:
         if isinstance(driver, drivers.Claude) and self.project.board.get("block_destructive", True):
             cmd += ["--settings", str(self.write_command_hook(stem))]
         idle_min = task.get("idle_timeout") or self.idle_timeout
+        max_tokens = int(self.project.board.get("max_tokens") or 0)
         env = {**child_env(), **(conf.get("env") or {}), "BOARD_WORKER": "1", "BOARD_TASK": task["id"]}
 
         out_path, err_path = stem.with_suffix(".out.log"), stem.with_suffix(".err.log")
@@ -436,6 +437,14 @@ class Dispatcher:
                     if line.strip():
                         driver.feed(line.rstrip("\r"), st)
                         state["last_activity"], cmd_killed_at = time.time(), None
+                used = st.usage.get("total_tokens") or st.usage.get("input_tokens", 0) + st.usage.get("output_tokens", 0)
+                if max_tokens and used > max_tokens and not st.over_budget:
+                    # also when the worker just exited: usage that arrives in its last output counts, and a run
+                    # that ended over budget without a report must not be retried
+                    st.over_budget = f"this worker run used {used:,} tokens, over board.max_tokens = {max_tokens:,}"
+                    if not exited:
+                        kill_worker(f"killed worker: {st.over_budget}")
+                        break
                 if exited:
                     break
                 idle = time.time() - state["last_activity"]
@@ -495,6 +504,12 @@ class Dispatcher:
         usage = dict(st.usage)
         usage.setdefault("total_tokens", usage.get("input_tokens", 0) + usage.get("output_tokens", 0))
         task.setdefault("usage", []).append(usage)
+        warn_tokens = int(self.project.board.get("warn_tokens") or 0)
+        spent = sum(u.get("total_tokens", 0) for u in task["usage"])
+        set_flags(task, "tokens", [flag(
+            "warn", f"used {spent:,} tokens over {len(task['usage'])} run(s), above board.warn_tokens = "
+                    f"{warn_tokens:,}: split the task or tighten its spec (Context files, exact names) next time")]
+                  if warn_tokens and spent > warn_tokens else [])
         self.check_commands(task, st.commands)
         if "WORKER REPORT" in response:
             self.submit(task, SUBMITTED)
@@ -521,6 +536,14 @@ class Dispatcher:
             self.on_quota(task)
             store.save(task)
             return "quota"
+        if st.over_budget:  # a retry would spend another budget: stop and let the lead decide
+            self.submit(task, WORKER_FAILED)
+            task["reports"].append(
+                f"OVER TOKEN BUDGET: {st.over_budget}. Not retried. Split the task, add `## Context files` and exact "
+                "names to the spec, or raise board.max_tokens, then `board requeue`.")
+            store.save(task)
+            self.check_others(task)
+            return "done"
         if task["attempt"] < self.project.board["attempts"]:
             task["attempt"] += 1
             store.save(task)
@@ -543,7 +566,44 @@ class Dispatcher:
         with self._damage_lock:
             with self._beat_lock:
                 busy = set(self._slots) - {task["id"]}
-            check_damage(self.store, task["result_tree"], skip=busy | {task["id"]})
+            skip = busy | {task["id"]}
+            found = check_damage(self.store, task["result_tree"], skip=skip)
+            if found and self.project.board.get("auto_restore_victims"):
+                restored = self.auto_restore(found)
+                if restored:
+                    # compare against the tree this task finished with, plus the files just put back
+                    tree = self.store.overlay_tree(task["result_tree"], self.store.snapshot(), restored)
+                    check_damage(self.store, tree, skip=skip)
+
+    def auto_restore(self, found: dict[str, list[str]]) -> list[str]:
+        """`board.auto_restore_victims`: put back the files of a finished task that another WORKER
+        task changed or deleted (the damage flag names it among its `culprits`: tasks whose own diff touched
+        the file or whose command deleted it; `suspects` also lists tasks that merely ran meanwhile, which
+        proves nothing). Applies the victim's
+        saved changes only when they apply cleanly; never touches damage the lead or an unknown
+        process may have caused on purpose. Recorded on the victim (`auto_restored`, flag).
+        Returns the files put back."""
+        restored_files: list[str] = []
+        for victim_id, files in found.items():
+            victim = self.store.load(victim_id)
+            damage = next((f for f in victim.get("flags", []) if f["kind"] == "damaged"), None)
+            files = [p for p in files if p in (damage or {}).get("culprit_files", [])]
+            if not damage or not damage.get("culprits") or not files or not victim.get("result_tree"):
+                continue
+            outcome, _ = self.store.restore_task_files(victim, files)
+            if outcome != "restored":
+                continue
+            suspects = list(damage["culprits"])
+            note = f"restored automatically after {', '.join(suspects)} changed them: {', '.join(files)}"
+
+            def record(fresh: dict, files=files, suspects=suspects, note=note) -> None:
+                fresh.setdefault("auto_restored", []).append({"at": now(), "files": files, "suspects": suspects})
+                set_flags(fresh, "auto_restored", [flag("warn", note, files, suspects=suspects)])
+
+            self.store.update(victim_id, record)
+            restored_files += files
+            print(f"{now()} {victim_id}: {note}", flush=True)
+        return restored_files
 
     def on_quota(self, task: dict) -> None:
         """Mark the task's worker+model as exhausted and, when the worker lists `quota_fallback`

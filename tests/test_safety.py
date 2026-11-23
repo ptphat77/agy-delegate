@@ -81,6 +81,68 @@ def test_task_that_deletes_another_tasks_file_is_flagged_and_restore_fixes_it(ed
     assert task(root, "T001")["status"] == "accepted"
 
 
+def enable_auto_restore(root):
+    config = root / ".delegate" / "config.toml"
+    config.write_text(config.read_text().replace("[board]", "[board]\nauto_restore_victims = true", 1))
+
+
+def test_auto_restore_victims_puts_back_files_another_worker_deleted(edit_project):
+    root = edit_project
+    enable_auto_restore(root)
+    board(root, "add", str(edit_spec(root, "a", ["src/a.txt"], ["WRITE: src/a.txt one"])))
+    board(root, "dispatch")
+    board(root, "add", str(edit_spec(root, "b", ["b.txt"], ["WRITE: b.txt two", "DELETE: src/a.txt"])))
+    out = board(root, "dispatch").stdout
+    assert "T001: restored automatically after T002 changed them: src/a.txt" in out
+    assert (root / "src" / "a.txt").read_text() == "one\n"  # put back without the lead doing anything
+    assert flags(root, "T001", "damaged") == []
+    [note] = flags(root, "T001", "auto_restored")
+    assert note["severity"] == "warn" and note["suspects"] == ["T002"]
+    assert task(root, "T001")["auto_restored"][0]["files"] == ["src/a.txt"]
+    assert "auto_restored" in board(root, "list").stdout
+    board(root, "accept", "T001")  # nothing left to restore by hand
+    assert task(root, "T002")["status"] == "submitted"  # the culprit is still the lead's to review
+
+
+def test_auto_restore_is_off_by_default(edit_project):
+    root = edit_project
+    board(root, "add", str(edit_spec(root, "a", ["src/a.txt"], ["WRITE: src/a.txt one"])))
+    board(root, "dispatch")
+    board(root, "add", str(edit_spec(root, "b", ["b.txt"], ["DELETE: src/a.txt"])))
+    board(root, "dispatch")
+    assert not (root / "src" / "a.txt").exists() and flags(root, "T001", "damaged")  # off: only flagged
+    assert not flags(root, "T001", "auto_restored")
+
+
+def test_auto_restore_never_undoes_the_leads_own_deletion(edit_project):
+    root = edit_project
+    enable_auto_restore(root)
+    board(root, "add", str(edit_spec(root, "a", ["src/a.txt"], ["WRITE: src/a.txt one"])))
+    board(root, "dispatch")
+    (root / "src" / "a.txt").unlink()  # the lead removes the file on purpose
+    board(root, "add", str(edit_spec(root, "c", ["c.txt"], ["WRITE: c.txt three"])))  # an unrelated task runs next
+    out = board(root, "dispatch").stdout
+    assert "restored automatically" not in out
+    assert not (root / "src" / "a.txt").exists()  # not put back
+    [damage] = flags(root, "T001", "damaged")
+    assert damage["suspects"] == ["T002"] and damage["culprits"] == []  # T002 merely ran meanwhile
+    assert not flags(root, "T001", "auto_restored")
+
+
+def test_auto_restore_only_puts_back_the_files_the_worker_touched(edit_project):
+    root = edit_project
+    enable_auto_restore(root)
+    board(root, "add", str(edit_spec(root, "a", ["src/a.txt", "src/lead.txt"],
+                                      ["WRITE: src/a.txt one", "WRITE: src/lead.txt two"])))
+    board(root, "dispatch")
+    (root / "src" / "lead.txt").write_text("lead edit\n")  # the lead's own edit to another of its files
+    board(root, "add", str(edit_spec(root, "b", ["b.txt"], ["DELETE: src/a.txt"])))
+    board(root, "dispatch")
+    assert (root / "src" / "a.txt").read_text() == "one\n"  # the worker's deletion is undone
+    assert (root / "src" / "lead.txt").read_text() == "lead edit\n"  # the lead's edit is not
+    assert flags(root, "T001", "damaged")[0]["files"] == ["src/lead.txt"]
+
+
 def test_follow_up_task_in_the_same_scope_is_not_damage(edit_project):
     root = edit_project
     board(root, "add", str(edit_spec(root, "a", ["a.txt"], ["WRITE: a.txt one"])))
@@ -105,6 +167,100 @@ def test_lead_edit_is_flagged_and_restore_needs_overwrite_when_patch_conflicts(e
     board(root, "restore", "T001", "--overwrite")
     assert (root / "a.txt").read_text() == "one\n"
     board(root, "accept", "T001")
+
+
+def test_adopt_takes_only_the_leads_own_edits_and_keeps_other_checks(edit_project):
+    root = edit_project
+    board(root, "add", str(edit_spec(root, "a", ["a.txt", "b.txt"], ["WRITE: a.txt one", "WRITE: b.txt two"])))
+    board(root, "dispatch")
+    (root / "a.txt").write_text("lead fix\n")
+    (root / "b.txt").write_text("lead other\n")
+    refused = board(root, "accept", "T001", check=False)
+    assert refused.returncode and "board adopt T001" in refused.stderr
+    assert sorted(flags(root, "T001", "damaged")[0]["files"]) == ["a.txt", "b.txt"]
+    bad = board(root, "adopt", "T001", "c.txt", check=False)
+    assert bad.returncode and "not flagged" in bad.stderr
+    out = board(root, "adopt", "T001", "a.txt").stdout
+    assert "adopted the current state of a.txt" in out and "still flagged: b.txt" in out
+    assert flags(root, "T001", "damaged")[0]["files"] == ["b.txt"]  # only the adopted file was re-baselined
+    assert board(root, "accept", "T001", check=False).returncode  # b.txt is still damaged
+    board(root, "adopt", "T001")  # no paths: every flagged file
+    assert flags(root, "T001", "damaged") == []
+    board(root, "accept", "T001")
+    t = task(root, "T001")
+    assert t["status"] == "accepted" and [a["files"] for a in t["adopted"]] == [["a.txt"], ["b.txt"]]
+    assert (root / "a.txt").read_text() == "lead fix\n"  # the lead's edit is kept, not restored
+    assert "adopted" in board(root, "show", "T001").stdout
+
+
+def test_adopt_a_file_the_lead_deleted(edit_project):
+    root = edit_project
+    board(root, "add", str(edit_spec(root, "a", ["a.txt"], ["WRITE: a.txt one"])))
+    board(root, "dispatch")
+    (root / "a.txt").unlink()
+    board(root, "adopt", "T001")
+    assert flags(root, "T001", "damaged") == []
+    board(root, "accept", "T001")
+    assert board(root, "adopt", "T001").stdout.startswith("T001: no files changed")
+
+
+def test_adopt_refuses_what_a_worker_did_unless_named_or_forced(edit_project):
+    root = edit_project
+    board(root, "add", str(edit_spec(root, "a", ["src/a.txt"], ["WRITE: src/a.txt one"])))
+    board(root, "dispatch")
+    board(root, "add", str(edit_spec(root, "b", ["b.txt"], ["DELETE: src/a.txt"])))
+    board(root, "dispatch")
+    [damage] = flags(root, "T001", "damaged")
+    assert damage["culprits"] == ["T002"] and damage["culprit_files"] == ["src/a.txt"]
+    refused = board(root, "adopt", "T001", check=False)
+    assert refused.returncode and "T002" in refused.stderr and "not because of you" in refused.stderr
+    assert flags(root, "T001", "damaged")  # nothing adopted
+    named = board(root, "adopt", "T001", "src/a.txt")  # naming the path is a deliberate choice, with a warning
+    assert "which task(s) T002 changed" in named.stderr and flags(root, "T001", "damaged") == []
+
+
+def test_adopt_force_takes_a_workers_change(edit_project):
+    root = edit_project
+    board(root, "add", str(edit_spec(root, "a", ["src/a.txt"], ["WRITE: src/a.txt one"])))
+    board(root, "dispatch")
+    board(root, "add", str(edit_spec(root, "b", ["b.txt"], ["DELETE: src/a.txt"])))
+    board(root, "dispatch")
+    board(root, "adopt", "T001", "--force")
+    assert flags(root, "T001", "damaged") == []
+
+
+def test_adopt_normalizes_paths_and_handles_unicode_and_special_names(edit_project):
+    root = edit_project
+    names = ["dữliệu/tệp.txt", "a[1].txt"]
+    board(root, "add", str(edit_spec(root, "a", names, [f"WRITE: {n} one" for n in names])))
+    board(root, "dispatch")
+    for n in names:
+        (root / n).write_text("lead\n", encoding="utf-8")
+    board(root, "adopt", "T001", "./a[1].txt")  # a leading ./ names the same file
+    assert sorted(flags(root, "T001", "damaged")[0]["files"]) == ["dữliệu/tệp.txt"]
+    board(root, "adopt", "T001")
+    assert flags(root, "T001", "damaged") == []
+    board(root, "accept", "T001")
+
+
+def test_adopt_works_on_an_accepted_task_and_only_on_finished_ones(edit_project):
+    root = edit_project
+    board(root, "add", str(edit_spec(root, "a", ["a.txt"], ["WRITE: a.txt one"])))
+    board(root, "add", str(edit_spec(root, "b", ["b.txt"], ["WRITE: b.txt two"])), "--after", "T001")
+    board(root, "dispatch")
+    board(root, "accept", "T001")
+    (root / "a.txt").write_text("lead after accept\n")
+    board(root, "add", str(edit_spec(root, "c", ["c.txt"], ["WRITE: c.txt x"])))
+    board(root, "dispatch")
+    assert "after accept" in flags(root, "T001", "damaged")[0]["message"]
+    board(root, "adopt", "T001")  # re-baselines accepted_tree
+    assert flags(root, "T001", "damaged") == [] and task(root, "T001")["status"] == "accepted"
+    feedback = root / ".plan" / "fb.md"
+    feedback.write_text("fix this first\n", encoding="utf-8")
+    board(root, "reject", "T002", str(feedback))
+    assert task(root, "T002")["status"] == "changes_requested"
+    refused = board(root, "adopt", "T002", check=False)  # not a finished state: nothing to adopt edits into
+    assert refused.returncode and "changes_requested" in refused.stderr
 
 
 def test_accept_force_takes_the_current_state(edit_project):

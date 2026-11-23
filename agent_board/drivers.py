@@ -28,6 +28,7 @@ class RunState:
     error: str = ""
     tail: list[str] = field(default_factory=list)  # last plain-text lines, for drivers without events
     commands: list[str] = field(default_factory=list)  # shell commands the agent ran, in order
+    over_budget: str = ""       # set by the dispatcher when it killed the run for `board.max_tokens`
 
     def ran(self, params: dict | None) -> None:
         """Record the shell command of a tool call, if it has one (checked for destructive commands)."""
