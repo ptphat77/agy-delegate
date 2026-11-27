@@ -39,11 +39,8 @@ agents = [{{LEADS}}]         # informational; `board init --lead ...` writes the
 #   quota_markers  text in stderr/errors meaning "out of quota"
 
 [workers.agy]
-models = { small = "gemini-3.8-flash-low", heavy = "gemini-3.8-flash-high" }
+models = { small = "gemini-3.8-flash-low", medium = "gemini-3.8-flash-medium", default = "gemini-3.8-flash-high", heavy = "gemini-3.8-flash-high" }
 # quota_fallback = ["heavy", "small"]
-
-[workers.claude]
-models = { small = "haiku", default = "sonnet", heavy = "opus" }
 
 [workers.codex]
 models = {}

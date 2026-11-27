@@ -17,7 +17,7 @@
 
 ## Worker choice
 - Default worker: see `board.default_worker` in `config.toml`.
-- <e.g. "use `claude --model small` for test-writing, `agy` for everything else">
+- <e.g. "use `agy --model small` for test-writing/boilerplate, `agy --model default` for complex tasks">
 
 ## Guard per subproject
 - <e.g. a spec touching `backend/` gets `## Guard` with `cd backend; uv run pytest -q`>
