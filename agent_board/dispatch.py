@@ -211,17 +211,45 @@ def child_env(base: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
-def run_commands(project: Project, log_path: Path, lines: list[str], timeout_min: float | None = None) -> dict:
+@contextlib.contextmanager
+def keepalive(callback):
+    """Call `callback()` every min(30, STALE_S/3, LEASE_S/3) seconds from a background thread while the
+    block runs, so a long command does not make the dispatcher look dead (see `dispatcher_state`)."""
+    if callback is None:
+        yield
+        return
+    stop = threading.Event()
+    interval = min(30.0, STALE_S / 3, LEASE_S / 3)
+
+    def tick() -> None:
+        while not stop.wait(interval):
+            try:
+                callback()
+            except Exception:  # a failed renewal must not kill the command; the next tick tries again
+                pass
+
+    thread = threading.Thread(target=tick, name="board-keepalive", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join(timeout=10)
+
+
+def run_commands(project: Project, log_path: Path, lines: list[str], timeout_min: float | None = None,
+                 renew=None) -> dict:
     """Run command lines one by one from the repo root, writing their output to `log_path`;
     return {passed, at, commands} for the task JSON. With `board.test_count_regex` set, each
-    command also records `test_count`: the sum of the regex's first group over its whole output."""
+    command also records `test_count`: the sum of the regex's first group over its whole output.
+    `renew` is called periodically while the commands run (heartbeat and lease renewal)."""
     shell = verify_shell(project.board.get("verify_shell"))
     env = {k: v for k, v in child_env().items() if not k.startswith("BOARD_")}
     timeout_min = timeout_min or project.board["idle_timeout"]
     count_regex = project.board.get("test_count_regex") or ""
     results = []
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(log_path, "wb") as log:
+    with open(log_path, "wb") as log, keepalive(renew):
         for line in lines:
             log.seek(0, os.SEEK_END)  # the previous command wrote through its own handle
             log.write(f"$ {line}\n".encode())
@@ -256,7 +284,7 @@ def final_guard_commands(project: Project) -> list[str]:
     return list(configured if configured is not None else project.board.get("guard") or [])
 
 
-def run_final_guard(project: Project, store: Store, lock=None) -> dict | None:
+def run_final_guard(project: Project, store: Store, lock=None, renew=None) -> dict | None:
     """Run the final guard once on the current tree (all tasks' work together), save the result
     in `<board>/_final_guard.json` and re-check every finished task for damage. None when no
     final guard is configured."""
@@ -265,7 +293,7 @@ def run_final_guard(project: Project, store: Store, lock=None) -> dict | None:
         return None
     tree = store.snapshot()
     with lock or contextlib.nullcontext():
-        result = run_commands(project, store.dir / "final-guard.log", lines)
+        result = run_commands(project, store.dir / "final-guard.log", lines, renew=renew)
     result.update(tree=tree, tasks=[t["id"] for t in store.all()])
     store.write_json(store.dir / FINAL_GUARD_FILE, result)
     check_damage(store, tree)
@@ -657,10 +685,18 @@ class Dispatcher:
 
     def run_commands(self, task: dict, lines: list[str], label: str) -> dict:
         """Run command lines from the repo root; return {passed, at, commands} for the task JSON."""
-        self.beat(task["id"], {"task": task["id"], "worker": label.lower(), "attempt": task["attempt"],
-                               "started": time.time(), "last_activity": time.time(), "step": f"running {label}"})
+        state = {"task": task["id"], "worker": label.lower(), "attempt": task["attempt"],
+                 "started": time.time(), "last_activity": time.time(), "step": f"running {label}"}
+        self.beat(task["id"], state)
         log = self.store.dir / f"{task['id']}-r{len(task['feedback']) + 1}.{label.lower()}.log"
-        return run_commands(self.project, log, lines, self.idle_timeout)
+
+        def renew() -> None:  # the main thread waits on the command: only this thread writes the task
+            self.beat(task["id"], state)
+            if task.get("status") == IN_PROGRESS:
+                task["lease"] = self.new_lease()
+                self.store.save(task)
+
+        return run_commands(self.project, log, lines, self.idle_timeout, renew=renew)
 
     def baseline(self, task: dict) -> None:
         """Run the Guard before the worker starts (first round only, `board.guard_baseline`), so
@@ -703,10 +739,11 @@ class Dispatcher:
         self.since_final = 0
         if not final_guard_commands(self.project):
             return
-        self.beat("final", {"task": "final guard", "worker": "board", "attempt": 1, "started": time.time(),
-                            "last_activity": time.time(), "step": "running Final guard"})
+        state = {"task": "final guard", "worker": "board", "attempt": 1, "started": time.time(),
+                 "last_activity": time.time(), "step": "running Final guard"}
+        self.beat("final", state)
         try:
-            result = run_final_guard(self.project, self.store, self._guard_lock)
+            result = run_final_guard(self.project, self.store, self._guard_lock, renew=lambda: self.beat("final", state))
         finally:
             self.beat("final", None)
         print(f"{now()} final guard: {'ok' if result['passed'] else 'FAIL'}", flush=True)

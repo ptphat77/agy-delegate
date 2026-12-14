@@ -235,3 +235,16 @@ def test_overlay_tree_handles_files_directories_deletions_and_odd_names(project)
     assert "plain.txt/inner.txt" in ls(out2) and "plain.txt" not in [p for p in ls(out2) if "/" not in p]
     assert "dữliệu" in ls(out2) and "dữliệu/tệp.txt" not in ls(out2)
     assert store.overlay_tree(base, base, ["plain.txt"]) == base  # nothing to change: same tree
+
+
+def test_powershell_comma_lists_are_split_into_paths(tmp_path):
+    scope = ["apps/match-server/src", "packages/sim/test/support"]
+    cmd = ("Remove-Item -LiteralPath 'apps/match-server/src/bot/index.ts',"
+           "'packages/sim/test/support/ks.ts'")
+    assert destructive_commands([cmd], scope, tmp_path) == []
+    out = destructive_commands([cmd.replace("packages/sim/test/support/ks.ts", "other/ks.ts")], scope, tmp_path)
+    assert [h["paths"] for h in out] == [["other/ks.ts"]]
+    bare = destructive_commands(["rm other/a.ts,apps/match-server/src/b.ts"], scope, tmp_path)
+    assert [h["paths"] for h in bare] == [["other/a.ts"]]
+    # a comma inside one quoted bash filename is a single path
+    assert [h["paths"] for h in destructive_commands(["rm 'other/a,b.ts'"], scope, tmp_path)] == [["other/a,b.ts"]]

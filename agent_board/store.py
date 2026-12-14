@@ -396,6 +396,23 @@ def _unquote(word: str) -> str:
     return word[1:-1] if len(word) >= 2 and word[0] == word[-1] and word[0] in "\"'" else word
 
 
+def _split_commas(token: str) -> list[str]:
+    """`token` split on commas outside quotes (PowerShell array arguments: `'a','b'`, `a,b`); a comma
+    inside quotes (a legal bash filename) stays. Empty parts are dropped."""
+    parts, cur, quote = [], "", ""
+    for ch in token:
+        if quote:
+            quote = "" if ch == quote else quote
+        elif ch in "\"'":
+            quote = ch
+        elif ch == ",":
+            parts.append(cur)
+            cur = ""
+            continue
+        cur += ch
+    return [p for p in [*parts, cur] if p]
+
+
 def _inner_script(head: str, words: list[str]) -> str | None:
     """The script a shell wrapper runs (`bash -lc 'a && b'`, `powershell -Command "..."`, `cmd /c ...`,
     `eval ...`), which is a command line of its own, or None."""
@@ -425,7 +442,8 @@ def _scan(command: str, shown: str, scope: list[str], root: Path, escape: str, h
     for segment in split_segments(command, escape):
         for inner in _substitutions(segment, backticks=escape == "\\"):
             _scan(inner, shown, scope, root, escape, hits, cwd, depth + 1)
-        words = [_unquote(w) for w in _TOKENS.findall(segment)]
+        raw = _TOKENS.findall(segment)
+        words = [_unquote(w) for w in raw]
         while words and words[0] in ("&", "sudo", "command", "exec"):
             words = words[1:]
         if not words:
@@ -452,6 +470,9 @@ def _scan(command: str, shown: str, scope: list[str], root: Path, escape: str, h
             continue
         if head in DELETERS and scope:
             args = [a for a in words[1:] if not a.startswith("-")]
+            tail = raw[len(raw) - len(words) + 1:]
+            if any("," in w for w in tail):  # PowerShell comma lists: `Remove-Item 'a','b'`
+                args = [_unquote(p) for w in tail for p in _split_commas(w) if not _unquote(p).startswith("-")]
             if head in MOVERS and len(args) > 1:
                 args = args[:-1]  # the destination
             paths = [p for p in (_repo_path(root, cwd, a) for a in args) if p]

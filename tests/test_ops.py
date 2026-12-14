@@ -221,3 +221,38 @@ def test_a_bad_token_option_stops_with_a_clear_message(edit_project):
     result = run(root, ".delegate/kit/board.py", "list", check=False)
     assert result.returncode and "board.max_tokens must be a whole number" in result.stderr
     assert "Traceback" not in result.stderr
+
+
+def test_dispatcher_stays_alive_while_a_long_command_runs(tmp_path, monkeypatch):
+    """A Verify/Guard/Baseline command longer than STALE_S must not make the task look orphaned."""
+    import threading
+
+    from agent_board import dispatch
+    from agent_board.project import DEFAULTS, Project
+    from agent_board.store import Store
+
+    monkeypatch.setattr(dispatch, "STALE_S", 1.5)
+    monkeypatch.setattr(dispatch, "LEASE_S", 1.5)
+    store = Store(Project(root=tmp_path, config=DEFAULTS, has_config=False))
+    monkeypatch.setitem(store.project.board, "verify_shell", [sys.executable, "-c"])  # the line is Python code
+    disp = dispatch.Dispatcher(store.project, store, 10, 5)
+    t = {"id": "T001", "status": "in_progress", "attempt": 1, "feedback": [], "spec": "", "title": "x",
+         "lease": disp.new_lease()}
+    store.save(t)
+    seen, stop = [], threading.Event()
+
+    def watcher():  # another shell running `board list` / `status`
+        while not stop.is_set():
+            seen.append((dispatch.reap_orphans(store), dispatch.dispatcher_state(store) is not None))
+            time.sleep(0.2)
+
+    thread = threading.Thread(target=watcher)
+    thread.start()
+    try:
+        result = disp.run_commands(t, ["import time; time.sleep(4)"], "Baseline")
+    finally:
+        stop.set()
+        thread.join()
+    assert result["passed"], result
+    assert all(r == [] for r, _ in seen) and all(alive for _, alive in seen[1:]), seen
+    assert store.load("T001")["status"] == "in_progress"
