@@ -7,7 +7,7 @@ import time
 
 import psutil
 
-from test_e2e import board, project, task  # noqa: F401  (fixture)
+from test_e2e import _enable_guard_baseline, board, project, task  # noqa: F401  (fixture)
 from test_safety import add_edit_worker, edit_spec, flags, edit_project  # noqa: F401  (fixture)
 
 
@@ -256,3 +256,47 @@ def test_dispatcher_stays_alive_while_a_long_command_runs(tmp_path, monkeypatch)
     assert result["passed"], result
     assert all(r == [] for r, _ in seen) and all(alive for _, alive in seen[1:]), seen
     assert store.load("T001")["status"] == "in_progress"
+
+
+def guard_task(root, guard_cmd, baseline=False):
+    if baseline:
+        _enable_guard_baseline(root)
+    spec = root / ".plan" / "g.md"
+    spec.parent.mkdir(exist_ok=True)
+    spec.write_text("# Task 1: guard\n\n## Scope\n- `hello.txt`\n\n## Out of scope\n- rest\n\n"
+                    f"## Guard\n```\n{guard_cmd}\n```\n")
+    board(root, "add", str(spec))
+    board(root, "dispatch")
+
+
+def test_accept_refuses_a_new_guard_failure_unless_forced(project):
+    guard_task(project, "git no-such-command")
+    refused = board(project, "accept", "T001", check=False)
+    assert refused.returncode != 0
+    assert "T001" in refused.stderr and "git no-such-command" in refused.stderr
+    assert "guard.log" in refused.stderr and "other parallel work" in refused.stderr
+    assert task(project, "T001")["status"] != "accepted"
+    board(project, "accept", "T001", "--force")
+    assert task(project, "T001")["status"] == "accepted"
+
+
+def test_accept_passes_a_guard_failure_that_was_already_in_the_baseline(project):
+    guard_task(project, "git no-such-command", baseline=True)
+    accepted = board(project, "accept", "T001")
+    assert task(project, "T001")["status"] == "accepted"
+    assert "baseline" in accepted.stderr
+
+
+def test_accept_passes_a_green_guard(project):
+    guard_task(project, "git --version")
+    board(project, "accept", "T001")
+    assert task(project, "T001")["status"] == "accepted"
+
+
+def test_accept_passes_a_new_guard_failure_when_the_project_turns_the_check_off(project):
+    config = project / ".delegate" / "config.toml"
+    config.write_text(config.read_text().replace(
+        "# accept_requires_green_guard = true", "accept_requires_green_guard = false", 1))
+    guard_task(project, "git no-such-command")
+    board(project, "accept", "T001")
+    assert task(project, "T001")["status"] == "accepted"

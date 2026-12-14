@@ -24,6 +24,7 @@ DEFAULTS: dict = {
         "verify": True,            # run the spec's Verify commands after a report and record the result
         "guard": [],               # broader commands run after Verify for every task (e.g. the full test suite)
         "guard_baseline": False,   # run the Guard once before the worker starts, so failures that already existed are told apart
+        "accept_requires_green_guard": True,  # `accept` refuses a new Guard failure (not in the baseline) unless --force
         "parallel": 1,             # tasks run at once when their Scopes do not overlap (`dispatch --parallel`)
         # final_guard: commands run once on the whole tree when the board empties (default: `guard`)
         "verify_serial": False,    # also run Verify under the Guard lock (never two Verify/Guard at once)

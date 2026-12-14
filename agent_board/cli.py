@@ -14,8 +14,8 @@ import time
 from pathlib import Path
 
 from . import drivers, install
-from .dispatch import (Dispatcher, commands, dispatcher_state, final_guard_state, fmt, kill_procs, reap_orphans,
-                       requeue_orphans, run_commands, run_final_guard, slots, verify_commands)
+from .dispatch import (Dispatcher, commands, dispatcher_state, failed_commands, final_guard_state, fmt, kill_procs,
+                       preexisting_failures, reap_orphans, requeue_orphans, run_commands, run_final_guard, slots, verify_commands)
 from .project import KIT_DIR, Project, load
 from .store import (ACCEPTED, CHANGES_REQUESTED, CLAIMABLE, DAMAGE_CHECKED, LOCKING, NEEDS_ANSWER, OPEN, ORPHANED, PENDING,
                     REVERTED, SUBMITTED, WORKER_FAILED, Store, context_files, render_context, review_checklist,
@@ -605,6 +605,16 @@ def cmd_accept(project: Project, store: Store, args: argparse.Namespace) -> None
                          f"(a fix you made on purpose), `board adopt {task['id']}` takes it into the task and keeps "
                          f"the other checks. Otherwise restore the files with `board restore {task['id']}`; "
                          "`--force` accepts the current state and skips the damage check entirely.")
+    new = sorted(failed_commands(task.get("guard")) - set(preexisting_failures(task)))
+    if new and not args.force and project.board.get("accept_requires_green_guard", True):
+        log = store.dir / f"{task['id']}-r{len(task['feedback']) + 1}.guard.log"
+        raise SystemExit(f"{task['id']}: its Guard failed with a new failure (`board show {task['id']}` has the "
+                         f"output; log {log}):\n  " + "\n  ".join(new)
+                         + f"\nFix it and `board reject {task['id']}` with that output. `--force` only if the failure "
+                         "comes from other parallel work (another task's unfinished edits), not from this task.")
+    if old := preexisting_failures(task):
+        print(f"note: {task['id']}: Guard failures were already there before the worker started (baseline): "
+              + ", ".join(old), file=sys.stderr)
     for f in task_flags(task, store.all()):
         if f["kind"] in ("upstream", "hit"):
             print(f"warning ({f['kind']}): {f['message']}", file=sys.stderr)
@@ -979,7 +989,7 @@ def main() -> None:
     sub.add_parser("smoke").add_argument("id")
     p = sub.add_parser("accept")
     p.add_argument("id")
-    p.add_argument("--force", action="store_true", help="accept although the task's files changed after it finished")
+    p.add_argument("--force", action="store_true", help="accept although the task's files changed after it finished or its Guard failed with a new failure")
     p.add_argument("--checked", action="store_true",
                    help="you verified every item of the spec's ## Review checklist (except any --deferred)")
     p.add_argument("--checked-items", metavar="N,N",
