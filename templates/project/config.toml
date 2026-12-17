@@ -39,6 +39,7 @@ agents = [{{LEADS}}]         # informational; `board init --lead ...` writes the
 #   env          extra environment variables
 #   quota_markers  text in stderr/errors meaning "out of quota"
 
+# Example model slugs for `agy` — run `agy models` to see the slugs available for your account.
 [workers.agy]
 models = { small = "gemini-4-hydrogen-low", medium = "gemini-4-hydrogen-medium", default = "gemini-4-hydrogen-medium", heavy = "gemini-4-hydrogen-high" }
 # quota_fallback = ["heavy", "small"]
