@@ -41,7 +41,7 @@ agents = [{{LEADS}}]         # informational; `board init --lead ...` writes the
 
 # Example model slugs for `agy` — run `agy models` to see the slugs available for your account.
 [workers.agy]
-models = { small = "gemini-4-hydrogen-low", medium = "gemini-4-hydrogen-medium", default = "gemini-4-hydrogen-medium", heavy = "gemini-4-hydrogen-high" }
+models = { small = "gemini-helium-low", medium = "gemini-helium-medium", default = "gemini-helium-medium", heavy = "gemini-helium-high" }
 # quota_fallback = ["heavy", "small"]
 
 [workers.codex]
